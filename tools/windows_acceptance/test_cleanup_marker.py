@@ -45,7 +45,9 @@ def invoke(state, fixture, factory):
         return SimpleNamespace(CreateMutexW=create_mutex, CloseHandle=k.CloseHandle)
 
     argv = ["run.py", str(config), "--execute-experimental"]
-    with (patch.object(run, "C", SimpleNamespace(WinDLL=isolated_kernel)),
+    sandbox_ctypes = SimpleNamespace(WinDLL=isolated_kernel, c_void_p=C.c_void_p,
+                                     get_last_error=C.get_last_error)
+    with (patch.object(run, "C", sandbox_ctypes),
           patch.object(run, "WindowsJob", factory),
           patch.dict(sys.modules, {"telemetry": SimpleNamespace(Sensors=FixedSensors)}),
           patch.dict(os.environ, {"LOCALAPPDATA": str(state)}),

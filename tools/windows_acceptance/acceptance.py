@@ -42,7 +42,7 @@ def main(argv=None):
     directory = Path(tempfile.mkdtemp(prefix="lmh-win-", dir=args.output.resolve()))
     summary = directory / "results.json"
     report = dict(schema_version=1, started_utc=now(), revision=report_revision(),
-                  platform=platform.platform(), python=sys.version,
+                  platform=platform.platform(), python=sys.version, observer_pid=os.getpid(),
                   runner="github-hosted" if os.environ.get("GITHUB_ACTIONS") == "true" else "local",
                   status="RUNNING", tests=[])
     save(summary, report)
@@ -96,7 +96,8 @@ def main(argv=None):
                     yield from node.get("gate_pids", [])
                     for value in node.values():
                         yield from gate_pids(value)
-            row["fixture_pids"] = sorted(set(row.get("fixture_pids", [])) | set(gate_pids(row["evidence"])))
+            row["fixture_pids"] = sorted((set(row.get("fixture_pids", [])) | set(gate_pids(row["evidence"])))
+                                         - {report["observer_pid"]})
         except Exception as error:
             row.update(status="FAIL", evidence_error=repr(error))
         save(summary, report)
