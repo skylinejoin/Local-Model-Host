@@ -2,8 +2,12 @@
 import argparse, json, os, sys, time, ctypes as C
 from contextlib import contextmanager
 from pathlib import Path
-from policy import Limits,Task,Snapshot,Gate,pressure
+from policy import GPU_FIELDS, Limits, Task, Gate, pressure
 from windows_job import CleanupError, WindowsJob, close_job
+
+class EvidenceExpired(RuntimeError):
+    """Fresh evidence stopped covering the release boundary."""
+
 
 class AdmissionDeadlineExceeded(TimeoutError):
     """The application gate can no longer be released."""
@@ -25,7 +29,9 @@ def supervise(task,limits,sensors,backend,*,sleep=time.sleep,wait_seconds=60,run
     if clock is None:
         clock = lambda: clock_ns() / 1e9
     admission_deadline_ns = clock_ns() + round(wait_seconds * 1e9)
-    gate = Gate(limits, task)
+    required = tuple(getattr(sensors, 'required', ())) if isinstance(
+        getattr(sensors, 'required', ()), tuple) else ()
+    gate = Gate(limits, task, required)
     last_blocker = None
 
     def check_admission_deadline():
@@ -48,7 +54,7 @@ def supervise(task,limits,sensors,backend,*,sleep=time.sleep,wait_seconds=60,run
         check_admission_deadline()
         while True:
             try:
-                ready, why = gate.observe(sample_before_deadline())
+                ready, why = gate.observe(sample_before_deadline(), clock_ns())
             except AdmissionDeadlineExceeded:
                 raise
             except Exception:
@@ -65,7 +71,14 @@ def supervise(task,limits,sensors,backend,*,sleep=time.sleep,wait_seconds=60,run
             check_admission_deadline()
             # Fresh sample after establishing enforcement, before releasing gate.
             try:
-                why = pressure(sample_before_deadline(), limits, task, starting=True)
+                final_sample = sample_before_deadline()
+                if final_sample.evidence is not None:
+                    ready, why = gate.observe(final_sample, clock_ns())
+                    if not ready and not why:
+                        why = 'telemetry warming up'
+                else:
+                    why = pressure(final_sample, limits, task, starting=True,
+                                   now_ns=clock_ns(), required=required)
             except AdmissionDeadlineExceeded:
                 raise
             except Exception:
@@ -77,6 +90,16 @@ def supervise(task,limits,sensors,backend,*,sleep=time.sleep,wait_seconds=60,run
                 return {'status': 'not_started', 'reason': why}
             def authorize():
                 check_admission_deadline()
+                now = clock_ns()
+                blocker = pressure(final_sample, limits, task, starting=True,
+                                   now_ns=now, required=required)
+                if blocker:
+                    raise EvidenceExpired(blocker)
+                if final_sample.evidence is not None:
+                    expires = final_sample.evidence.limit(now, (*required, *(GPU_FIELDS if task.vram_peak_mib else ())))
+                    if expires is None:
+                        raise EvidenceExpired('telemetry expired before GO')
+                    return min(admission_deadline_ns, expires)
                 return admission_deadline_ns
 
             early = job.start(task.command, env, before_release=authorize)
@@ -105,10 +128,12 @@ def supervise(task,limits,sensors,backend,*,sleep=time.sleep,wait_seconds=60,run
                 code=job.poll()
                 if code is not None: return {'status':'completed' if code==0 else 'failed','exit_code':code, **evidence}
                 if clock()>=deadline: return {'status':'interrupted_unknown','reason':'runtime limit', **evidence}
-                try: why=pressure(sensors.sample(),limits,task,starting=False)
+                try: why=pressure(sensors.sample(),limits,task,starting=False,now_ns=clock_ns(),required=required)
                 except Exception: why='telemetry lost'
                 if why: return {'status':'interrupted_unknown','reason':why, **evidence}
                 sleep(limits.poll_seconds)
+    except EvidenceExpired as error:
+        return {'status': 'not_started', 'reason': str(error)}
     except AdmissionDeadlineExceeded:
         result = {'status': 'not_started', 'reason': 'admission timeout'}
         if last_blocker is not None:
@@ -152,11 +177,14 @@ def main():
     try:
         if err==183: p.error('Another controller is active in this Windows session.')
         try:
-            sensors = Sensors(uuid)
+            sensors = Sensors(uuid, nvml_sample_clock=cfg.get('nvml_sample_clock'))
             data_home = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local')
             marker = acquire_cleanup_marker(data_home / 'LocalModelHost')
-            result = supervise(task,limits,sensors,WindowsJob,env=env)
-            marker.unlink()  # managed_job has verified release before returning
+            try:
+                result = supervise(task,limits,sensors,WindowsJob,env=env)
+                marker.unlink()  # managed_job verified release before returning.
+            finally:
+                sensors.close()
         except CleanupError as exc:
             if exc.task_error is not None:
                 print(f'Task error: {exc.task_error}', file=sys.stderr)

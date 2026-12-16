@@ -496,6 +496,12 @@ class TelemetryAdapterTests(unittest.TestCase):
         self.sensor.ps = SimpleNamespace(cpu_percent=lambda _: 25)
         self.sensor.k = SimpleNamespace(GlobalMemoryStatusEx=self.fill_memory)
         self.sensor.uuid = "GPU-test"
+        self.sensor._configure(self.clock_ns)
+        self.now = 0
+
+    def clock_ns(self):
+        self.now += 100_000_000
+        return self.now
 
     @staticmethod
     def fill_memory(pointer):
@@ -505,7 +511,11 @@ class TelemetryAdapterTests(unittest.TestCase):
 
     def test_gpu_csv_and_memory_units(self):
         with patch("telemetry.subprocess.run", return_value=SimpleNamespace(stdout="GPU-test, 31, 8192\n")) as query:
-            self.assertEqual(self.sensor.sample(), Snapshot(25, 8192, 12288, 31, 8192))
+            self.sensor.sample()  # CPU counter warmup is not evidence.
+            s = self.sensor.sample()
+            self.assertEqual((s.cpu_pct,s.ram_free_mib,s.commit_free_mib,s.gpu_pct,s.vram_free_mib),
+                             (25,8192,12288,31,8192))
+            self.assertEqual(s.evidence.readings['gpu_pct'].quality.value, 'UNKNOWN')
         self.assertEqual(query.call_args.args[0][1:3], ["-i", "GPU-test"])
         self.assertEqual(query.call_args.kwargs["timeout"], 1)
         self.assertTrue(query.call_args.kwargs["check"])
@@ -515,28 +525,30 @@ class TelemetryAdapterTests(unittest.TestCase):
                       subprocess.CalledProcessError(1, "nvidia-smi")):
             with self.subTest(error=type(error).__name__):
                 with patch("telemetry.subprocess.run", side_effect=error):
-                    with self.assertRaisesRegex(RuntimeError, "configured GPU telemetry unavailable"):
-                        self.sensor.sample()
+                    s = self.sensor.sample()
+                    self.assertEqual(s.evidence.readings['gpu_pct'].quality.value, 'ERROR')
 
     def test_gpu_query_rejects_bad_rows(self):
         for output in ("", "GPU-other, 31, 8192\n", "GPU-test, 31\n",
                        "GPU-test, N/A, 8192\n", "GPU-test, 31, 8192\nGPU-test, 32, 8192\n"):
             with self.subTest(output=output):
                 with patch("telemetry.subprocess.run", return_value=SimpleNamespace(stdout=output)):
-                    with self.assertRaisesRegex(RuntimeError, "configured GPU telemetry unavailable"):
-                        self.sensor.sample()
+                    s = self.sensor.sample()
+                    self.assertEqual(s.evidence.readings['gpu_pct'].quality.value, 'ERROR')
 
     def test_native_memory_query_error_is_propagated(self):
         self.sensor.k.GlobalMemoryStatusEx = lambda _: False
-        with patch("telemetry.C.get_last_error", return_value=123, create=True), patch(
-            "telemetry.C.WinError", return_value=OSError("native memory query failed"), create=True,
-        ) as error:
-            with self.assertRaisesRegex(OSError, "native memory query failed"):
-                self.sensor.sample()
-        error.assert_called_once_with(123)
+        with patch("telemetry.subprocess.run", return_value=SimpleNamespace(stdout="GPU-test, 31, 8192\n")):
+            s = self.sensor.sample()
+        self.assertEqual(s.evidence.readings['ram_free_mib'].quality.value, 'ERROR')
+        self.assertIsNone(s.ram_free_mib)
 
     def test_gpu_query_can_be_unconfigured(self):
         self.sensor.uuid = None
+        self.sensor._configure(self.clock_ns)
         with patch("telemetry.subprocess.run") as query:
-            self.assertEqual(self.sensor.sample(), Snapshot(25, 8192, 12288))
+            self.sensor.sample()
+            s = self.sensor.sample()
+            self.assertEqual((s.cpu_pct,s.ram_free_mib,s.commit_free_mib), (25,8192,12288))
+            self.assertNotIn('gpu_pct', s.evidence.required)
         query.assert_not_called()

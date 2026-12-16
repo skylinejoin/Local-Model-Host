@@ -28,3 +28,53 @@ can leave it behind and future live attempts refuse to launch. If necessary,
 verify that the old Gate and its owned tree have exited (or reboot) before
 manually removing the marker. Do not remove it for a running controller. The
 dry-run path does not create it. Different OS users do not share the marker.
+
+## Telemetry Reliability
+
+The live controller attaches metadata independently to CPU, available RAM,
+the existing caller-visible commit indicator, GPU utilization, and free VRAM.
+Sample states are **WARMUP → FRESH → STALE** with **UNKNOWN** and **ERROR** as
+fail-closed alternatives. New source epochs require renewed stable evidence;
+a repeated cursor cannot advance stability or extend validity. A batch advances
+stability at most once; even an intermediate high sample vetoes the batch.
+A source state is evaluated again before GO. The GO expiry is the earlier of
+the admission deadline and the required evidence's earliest expiry. This is
+not a GPU resource reservation. The ordinary threshold/hysteresis settings
+and configured poll defaults are unchanged; sampling remains synchronous in
+this minimal implementation. A slow native query may block the sampler, but
+cannot make earlier readings fresh or extend the GO authorization.
+
+GPU utilization is preferred from NVIDIA's NVML sample cursor (requires a
+supported Windows driver and the `nvidia-ml-py` binding). Bootstrap drains
+historical samples without voting. A fast query, successful NVML call or a
+growing raw timestamp is not proof of age; `nvidia-smi` fallback values are
+diagnostic only. Configured GPU evidence is required even for a CPU-only
+task. **Without a validated source clock, live GPU-configured admission
+fails closed** (including the current CLI's explicitly GPU-configured
+CPU-only path). Dry-run and offline numeric simulations remain available.
+
+Do not set the optional top-level `"nvml_sample_clock": "verified-unix-us"`
+just to make admission pass. It enables an experimental mapping only after
+the operator has independently validated that this exact GPU/driver/API
+produces Unix-microsecond sample stamps and tested their correlation and
+age. It is not an NVIDIA guarantee. The mapper rejects implausible or
+discontinuous correlation and consumes a conservative lower bound, not an
+invented exact `observed_at`. Use the default diagnostic mode until then.
+The 400 ms GPU / 250 ms host and direct-memory TTL limits are preliminary;
+they have not been qualified on real Windows hardware.
+
+### Windows acceptance checklist (not executed by this implementation)
+
+1. In a disposable Windows session, install requirements, run unit tests and
+   dry-run. Verify that an unvalidated source stays UNKNOWN, and use the NVML
+   cursor to check identity, clock domain, warm-up, freeze and device recovery
+   before enabling the optional clock profile.
+2. Run an innocuous, short-lived application with a unique startup marker;
+   verify ACK is separate from stdout. Test delayed Gate receipt and lost
+   ACK, app exit code 125, live descendants, and no second launch while
+   verification is pending. Confirm Job active-count zero and marker removal.
+3. Confirm baseline CPU/memory settings stayed unchanged. Independently
+   qualify query tails and sample TTLs, stale CPU/RAM during slow GPU calls,
+   pressure recovery and admission latency. The 300 ms unit simulation only
+   demonstrates aliasing; real GPU pulse coverage and Windows acceptance are
+   separate work and not established here.

@@ -1,27 +1,257 @@
-"""Host telemetry; unknown data is never treated as spare capacity."""
-import ctypes as C, os, subprocess, csv, io
+"""Host telemetry with per-source evidence; unknown is never spare capacity."""
+import ctypes as C
 from ctypes import wintypes as W
-from policy import Snapshot
+import os
+import time
+import math
+import subprocess
+import csv
+import io
+from types import MappingProxyType
+
+from policy import Evidence, GPU_FIELDS, HOST_FIELDS, Quality, Reading, Snapshot
+
+# Experimental hard TTL limits. They do not change the controller poll interval.
+HOST_TTL_NS = 250_000_000
+GPU_TTL_NS = 400_000_000
+CPU_MIN_WINDOW_NS = 100_000_000
+MIB = 1048576
+
+
 class Memory(C.Structure):
-    _fields_=[('length',W.DWORD),('load',W.DWORD)]+[(n,C.c_ulonglong) for n in ('total_phys','avail_phys','total_page','avail_page','total_virtual','avail_virtual','avail_extended')]
-class Sensors:
-    def __init__(self,gpu_uuid=None):
-        import psutil
-        self.ps=psutil; self.uuid=gpu_uuid; psutil.cpu_percent(None)
-        if os.name!='nt': raise RuntimeError('live mode is Windows-only')
-        self.k=C.WinDLL('kernel32',use_last_error=True)
-        self.k.GlobalMemoryStatusEx.argtypes=[C.POINTER(Memory)]; self.k.GlobalMemoryStatusEx.restype=W.BOOL
-    def sample(self):
-        cpu=self.ps.cpu_percent(None); m=Memory(); m.length=C.sizeof(m)
-        if not self.k.GlobalMemoryStatusEx(C.byref(m)): raise C.WinError(C.get_last_error())
-        # GlobalMemoryStatusEx available page file is conservative commit availability for caller.
-        gpu=vram=None
-        if self.uuid:
+    _fields_ = [('length', W.DWORD), ('load', W.DWORD)] + [
+        (n, C.c_ulonglong) for n in ('total_phys', 'avail_phys', 'total_page',
+                                    'avail_page', 'total_virtual', 'avail_virtual', 'avail_extended')]
+
+
+class VerifiedUnixSampleClock:
+    """Opt-in only after validating the NVML source's Unix-us clock on this driver."""
+
+    def __init__(self, clock_ns, wall_ns=time.time_ns):
+        self.clock_ns, self.wall_ns = clock_ns, wall_ns
+        self.offset = None
+
+    def __call__(self, stamp_us, _query_begin, _query_end):
+        a = self.clock_ns()
+        wall = self.wall_ns()
+        b = self.clock_ns()
+        # Reject unreliable clock correlation rather than refreshing validity.
+        if b < a or b - a > 2_000_000:
+            self.offset = None
+            raise ValueError('cannot bound clock correlation')
+        lo, hi = a - wall, b - wall
+        previous, self.offset = self.offset, (lo, hi)
+        if previous is None:
+            return None
+        if lo > previous[1] + 5_000_000 or hi < previous[0] - 5_000_000:
+            self.offset = None
+            raise ValueError('wall/monotonic clock correlation shifted')
+        stamp_ns = stamp_us * 1000
+        earliest = stamp_ns + min(lo, previous[0]) - 5_000_000
+        latest = stamp_ns + max(hi, previous[1]) + 5_000_000
+        if earliest < 0 or latest > b + 5_000_000:
+            raise ValueError('impossible NVML timestamp')
+        return earliest
+
+
+class NvmlSource:
+    """NVML CPU timestamp is a source cursor, not a proven monotonic time."""
+
+    def __init__(self, api, gpu_uuid, *, verified_sample_clock=None):
+        self.api = api
+        self.gpu_uuid = gpu_uuid
+        self.device = None
+        self._initialized = False
+        self.verified_sample_clock = verified_sample_clock
+        self.epoch = 0
+        self.cursor = 0
+        self.warmed = False
+        self.last = None
+
+    def sample(self, clock_ns):
+        t0 = clock_ns()
+        peak = None
+        try:
+            if not self._initialized:
+                self.api.nvmlInit()
+                self._initialized = True
+            if self.device is None:
+                self.device = self.api.nvmlDeviceGetHandleByUUID(self.gpu_uuid)
+            free = self.api.nvmlDeviceGetMemoryInfo(self.device).free / MIB
+            mem_end = clock_ns()
             try:
-                r=subprocess.run(['nvidia-smi','-i',self.uuid,'--query-gpu=uuid,utilization.gpu,memory.free','--format=csv,noheader,nounits'],capture_output=True,text=True,timeout=1,check=True)
-                rows=list(csv.reader(io.StringIO(r.stdout),skipinitialspace=True))
-                if len(rows)!=1 or len(rows[0])!=3 or rows[0][0].strip()!=self.uuid: raise ValueError('unexpected GPU')
-                gpu,vram=map(float,rows[0][1:])
-            except (OSError,subprocess.SubprocessError,ValueError): gpu=vram=None
-            if gpu is None: raise RuntimeError('configured GPU telemetry unavailable')
-        return Snapshot(cpu,m.avail_phys/1048576,m.avail_page/1048576,gpu,vram)
+                kind, samples = self.api.nvmlDeviceGetSamples(
+                    self.device, self.api.NVML_GPU_UTILIZATION_SAMPLES, self.cursor)
+            except self.api.NVMLError_NotFound:
+                samples = []
+            end = clock_ns()
+            if samples and kind != self.api.NVML_VALUE_TYPE_UNSIGNED_INT:
+                raise ValueError('unexpected NVML utilization sample type')
+            ordered = sorted((int(s.timeStamp), int(s.sampleValue.uiVal)) for s in samples)
+            if (any(stamp <= self.cursor or not 0 <= v <= 100 for stamp, v in ordered)
+                    or len({stamp for stamp, _ in ordered}) != len(ordered)):
+                raise ValueError('NVML sample identity did not advance consistently')
+            if not self.warmed:
+                if ordered:
+                    self.cursor = ordered[-1][0]
+                    self.warmed = True
+                self.last = Reading(None, mem_end, end, self.epoch, None, None, Quality.WARMUP,
+                                    detail='waiting for first post-baseline NVML sample', source='NVML')
+            elif ordered:
+                self.cursor, value = ordered[-1]
+                peak = max(v for _, v in ordered)
+                lower = self.verified_sample_clock(self.cursor, mem_end, end) if self.verified_sample_clock else None
+                if type(lower) is int and 0 <= lower <= end:
+                    self.last = Reading(value, mem_end, end, self.epoch, self.cursor,
+                                        lower + GPU_TTL_NS, Quality.FRESH, source='NVML',
+                                        sample_id_domain='nvml_cpu_us')
+                else:
+                    self.last = Reading(value, mem_end, end, self.epoch, self.cursor, None,
+                                        Quality.UNKNOWN, detail='NVML sample clock is not validated',
+                                        source='NVML', sample_id_domain='nvml_cpu_us')
+            return free, t0, mem_end, self.last, peak
+        except (self.api.NVMLError, OSError, ValueError, AttributeError, TypeError) as error:
+            self.reset()
+            end = clock_ns()
+            unsupported = isinstance(error, (self.api.NVMLError_NotSupported, AttributeError))
+            return None, t0, end, Reading(None, t0, end, self.epoch, None, None,
+                       Quality.UNKNOWN if unsupported else Quality.ERROR, detail=type(error).__name__,
+                       source='NVML'), None
+
+    def reset(self):
+        self.epoch += 1
+        if isinstance(self.verified_sample_clock, VerifiedUnixSampleClock):
+            self.verified_sample_clock.offset = None
+        self.device = self.last = None
+        self.cursor = 0
+        self.warmed = False
+
+    def close(self):
+        if self._initialized:
+            self._initialized = False
+            try:
+                self.api.nvmlShutdown()
+            except self.api.NVMLError:
+                # Driver shutdown is separate from application tree cleanup.
+                pass
+
+
+class Sensors:
+    def __init__(self, gpu_uuid=None, *, nvml_sample_clock=None):
+        import psutil
+        if os.name != 'nt':
+            raise RuntimeError('live mode is Windows-only')
+        self.ps, self.uuid = psutil, gpu_uuid
+        self.k = C.WinDLL('kernel32', use_last_error=True)
+        self.k.GlobalMemoryStatusEx.argtypes = [C.POINTER(Memory)]
+        self.k.GlobalMemoryStatusEx.restype = W.BOOL
+        self._configure(time.monotonic_ns)
+        if nvml_sample_clock not in (None, 'verified-unix-us'):
+            raise ValueError('unknown NVML sample clock profile')
+        if gpu_uuid:
+            try:
+                import pynvml
+            except ImportError:
+                pass
+            else:
+                mapping = VerifiedUnixSampleClock(self.clock_ns) if nvml_sample_clock else None
+                self.nvml = NvmlSource(pynvml, gpu_uuid, verified_sample_clock=mapping)
+
+    def _configure(self, clock_ns):
+        self.clock_ns = clock_ns
+        self.required = HOST_FIELDS + (GPU_FIELDS if self.uuid else ())
+        self.nvml = None
+        self.serial = 0
+        self.cpu_last_call = None
+        self.cpu = None
+        self.cpu_epoch = 0
+        self.host_epoch = 0
+        self.host_failed = False
+
+    def _cpu(self):
+        t0 = self.clock_ns()
+        if self.cpu_last_call is not None and t0 - self.cpu_last_call < CPU_MIN_WINDOW_NS:
+            return self.cpu
+        try:
+            cpu = self.ps.cpu_percent(None)
+        except (OSError, RuntimeError) as error:
+            t1 = self.clock_ns()
+            self.cpu_last_call = None
+            self.cpu_epoch += 1
+            return Reading(None, t0, t1, self.cpu_epoch, None, None, Quality.ERROR,
+                           detail=type(error).__name__, source='psutil')
+        t1 = self.clock_ns()
+        warm = self.cpu_last_call is None
+        self.cpu_last_call = t1
+        self.cpu = Reading(None if warm else cpu, t0, t1, self.cpu_epoch,
+                           None if warm else self.serial, None if warm else t0 + HOST_TTL_NS,
+                           Quality.WARMUP if warm else Quality.FRESH, source='psutil')
+        return self.cpu
+
+    def _smi(self, t0, fallback=None):
+        gpu = vram = None
+        state = Quality.UNKNOWN
+        detail = 'nvidia-smi has no source sample timestamp or identity'
+        try:
+            r = subprocess.run(['nvidia-smi', '-i', self.uuid,
+                                '--query-gpu=uuid,utilization.gpu,memory.free',
+                                '--format=csv,noheader,nounits'],
+                               capture_output=True, text=True, timeout=1, check=True)
+            rows = list(csv.reader(io.StringIO(r.stdout), skipinitialspace=True))
+            if len(rows) != 1 or len(rows[0]) != 3 or rows[0][0].strip() != self.uuid:
+                raise ValueError('unexpected GPU')
+            gpu, vram = map(float, rows[0][1:])
+            if not (0 <= gpu <= 100 and math.isfinite(vram) and vram >= 0):
+                raise ValueError('invalid GPU reading')
+
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            state = Quality.ERROR
+            gpu = vram = None
+            detail = type(error).__name__
+        if fallback:
+            detail = f'{fallback.detail}; {detail}'
+        end = self.clock_ns()
+        epoch = fallback.source_epoch if fallback else 0
+        return (Reading(gpu, t0, end, epoch, None, None, state, detail=detail, source='nvidia-smi'),
+                Reading(vram, t0, end, epoch, None, None, state, detail=detail, source='nvidia-smi'))
+
+    def sample(self):
+        self.serial += 1
+        cpu = self._cpu()
+        t0 = self.clock_ns()
+        memory = Memory()
+        memory.length = C.sizeof(memory)
+        ok = self.k.GlobalMemoryStatusEx(C.byref(memory))
+        end = self.clock_ns()
+        if not ok and not self.host_failed:
+            self.host_epoch += 1
+        self.host_failed = not ok
+
+        def mem(v):
+            return Reading(v / MIB if ok else None, t0, end, self.host_epoch,
+                           self.serial if ok else None, t0 + HOST_TTL_NS if ok else None,
+                           Quality.FRESH if ok else Quality.ERROR,
+                           detail='' if ok else 'GlobalMemoryStatusEx failed', source='GlobalMemoryStatusEx')
+
+        readings = dict(cpu_pct=cpu, ram_free_mib=mem(memory.avail_phys),
+                        commit_free_mib=mem(memory.avail_page))
+        peak = None
+        if self.uuid:
+            if self.nvml is not None:
+                free, a, b, utilization, peak = self.nvml.sample(self.clock_ns)
+                if free is not None:
+                    readings['gpu_pct'] = utilization
+                    readings['vram_free_mib'] = Reading(free, a, b, utilization.source_epoch,
+                                                       self.serial, a + HOST_TTL_NS, Quality.FRESH,
+                                                       source='NVML memory')
+                else:
+                    readings['gpu_pct'], readings['vram_free_mib'] = self._smi(self.clock_ns(), utilization)
+            else:
+                readings['gpu_pct'], readings['vram_free_mib'] = self._smi(self.clock_ns())
+        evidence = Evidence(MappingProxyType(readings), self.required, peak)
+        return Snapshot(*(readings[k].value if k in readings else None for k in (*HOST_FIELDS, *GPU_FIELDS)),
+                        evidence=evidence)
+
+    def close(self):
+        if self.nvml:
+            self.nvml.close()
