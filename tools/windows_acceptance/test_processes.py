@@ -5,21 +5,36 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import uuid
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 
+DEADLINE_SCENARIOS = {
+    "in_time", "replay", "exact", "delayed_go", "delayed_gate", "duplicate"
+}
+
 
 def publish(directory, prefix, **data):
     now = time.monotonic_ns()
-    name = f"{prefix}-{os.getpid()}-{now}"
+    # monotonic_ns can return the same value for back-to-back calls on Windows.
+    # A UUID keeps evidence filenames unique without weakening atomic publication.
+    name = f"{prefix}-{os.getpid()}-{now}-{uuid.uuid4().hex}"
     tmp = directory / (name + ".tmp")
-    tmp.write_text(json.dumps(dict(event=prefix, monotonic_ns=now, reporter_pid=os.getpid(), **data)), encoding="utf-8")
-    tmp.rename(directory / (name + ".json"))
+    payload = dict(
+        event=prefix,
+        monotonic_ns=now,
+        reporter_pid=os.getpid(),
+        reporter_ppid=os.getppid(),
+        **data,
+    )
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    tmp.replace(directory / (name + ".json"))
 
 
 def events(directory, prefix):
-    return [json.loads(p.read_text(encoding="utf-8")) for p in sorted(directory.glob(f"{prefix}-*.json"))]
+    return [json.loads(p.read_text(encoding="utf-8"))
+            for p in sorted(directory.glob(f"{prefix}-*.json"))]
 
 
 def until(predicate, seconds, label):
@@ -42,7 +57,8 @@ def operate(role, directory):
         return 125
     if role == "short":
         publish(directory, "app", role=role)
-        time.sleep(.25)
+        until(lambda: list(directory.glob("continue-short-*.json")),
+              8, "deadline observer did not release short application")
         return 0
     if role == "hold":
         publish(directory, "app", role=role)
@@ -54,11 +70,14 @@ def operate(role, directory):
         return 0
     if role == "tree":
         publish(directory, "app", role=role)
-        child = subprocess.Popen(command(directory, "descendant"), stdin=subprocess.DEVNULL, close_fds=True)
+        child = subprocess.Popen(command(directory, "descendant"),
+                                 stdin=subprocess.DEVNULL, close_fds=True)
         publish(directory, "descendant-created", child_pid=child.pid)
-        # Stay alive until the observer verifies all three processes are actually in the Job.
+        # Stay alive until the observer verifies every launcher and interpreter
+        # is actually a member of the target Job.
         try:
-            until(lambda: list(directory.glob("continue-tree-*.json")), 6, "tree observer did not respond")
+            until(lambda: list(directory.glob("continue-tree-*.json")),
+                  6, "tree observer did not respond")
         except TimeoutError:
             return 99
         publish(directory, "parent-exit", child_pid=child.pid)
@@ -76,8 +95,16 @@ def traced_gate(directory, scenario, epoch, attempt, handle, separator, *args):
     sys.path.insert(0, str(ROOT))
     import gate_worker
 
-    if separator != "--" or args not in (tuple(command(directory, "short")), tuple(command(directory, "hold"))):
-        raise ValueError("Gate can only spawn the built-in fixture")
+    allowed = {
+        tuple(command(directory, "short")),
+        tuple(command(directory, "hold")),
+        tuple(command(directory, "tree")),
+    }
+    if separator != "--" or tuple(args) not in allowed:
+        raise ValueError("Gate can only spawn a built-in acceptance fixture")
+
+    publish(directory, "gate-start", scenario=scenario)
+
     fd = msvcrt.open_osfhandle(int(handle), os.O_WRONLY | os.O_BINARY)
     os.set_inheritable(fd, False)
     real_read = gate_worker.read_frame
@@ -86,12 +113,14 @@ def traced_gate(directory, scenario, epoch, attempt, handle, separator, *args):
     def observe_read(pipe):
         nonlocal deadline
         if scenario == "duplicate":
-            until(lambda: events(directory, "go-end"), 2, "second complete GO was not written")
+            until(lambda: events(directory, "go-end"),
+                  2, "second complete GO was not written")
         fields = real_read(pipe)
         deadline = fields["deadline_ns"]
         publish(directory, "gate-read", deadline_ns=deadline)
         if scenario == "delayed_gate":
-            until(lambda: time.monotonic_ns() >= deadline, 5, "delay did not cross deadline")
+            until(lambda: time.monotonic_ns() >= deadline,
+                  5, "delay did not cross deadline")
         return fields
 
     def clock():
@@ -105,14 +134,26 @@ def traced_gate(directory, scenario, epoch, attempt, handle, separator, *args):
             proc = subprocess.Popen(*spawn_args, **kwargs)
             publish(directory, "spawn-return", child_pid=proc.pid)
             if scenario == "ack_loss":
-                until(lambda: events(directory, "app"), 1.5, "application did not execute before ACK fault")
+                until(lambda: events(directory, "app"), 1.5,
+                      "application did not execute before ACK fault")
                 publish(directory, "ack-pipe-closed", child_pid=proc.pid)
                 outgoing.close()  # EOF on an actual pipe, before run_gate can write CREATED.
             return proc
 
         # A closed RawIO reports ValueError, which the unchanged Gate handles.
         gate_worker.read_frame = observe_read
-        return gate_worker.run_gate(sys.stdin.buffer, outgoing, epoch, attempt, args, clock_ns=clock, spawn=spawn)
+        result = gate_worker.run_gate(
+            sys.stdin.buffer, outgoing, epoch, attempt, args,
+            clock_ns=clock, spawn=spawn
+        )
+
+    publish(directory, "gate-finished", returncode=result)
+    if scenario in DEADLINE_SCENARIOS:
+        # Keep the real Gate interpreter alive until the observer has independently
+        # opened its process handle and checked IsProcessInJob.
+        until(lambda: list(directory.glob("continue-gate-*.json")),
+              8, "deadline observer did not release Gate")
+    return result
 
 
 if __name__ == "__main__":
