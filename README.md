@@ -51,3 +51,29 @@ python run.py config.local.json --execute-experimental
 ## License
 
 [MIT](LICENSE). Project concept and requirements by skylinejoin. See [LICENSE-NOTES.md](LICENSE-NOTES.md) for provenance and third-party boundaries.
+
+## 技术原理 / How it works
+
+```mermaid
+flowchart TD
+ A[采集 CPU RAM GPU VRAM] --> B{资源余量充足且连续稳定?}
+ B -->|否| A
+ B -->|是| C[建立受管 Job 并再次采样]
+ C --> D{允许启动?}
+ D -->|否| E[拒绝执行]
+ D -->|是| F[放行受管任务]
+ F --> G{超时或资源压力?}
+ G -->|否| H[继续监测直至结束]
+ H --> G
+ G -->|是| I[回收受管进程组]
+```
+
+核心策略位于 `policy.py`：启动前以预留量加任务预算作为门槛；运行中以剩余预留量作为压力门槛。启动和停止的 CPU/GPU 阈值不同，以减少边界波动造成的反复切换。 `run.py` 负责一次性任务生命周期和失败关闭，`telemetry.py` 获取系统及整卡数据，`windows_job.py` 尝试通过 Windows Job Object 施加 CPU 和提交内存限制。以上是现有实现，不是经过游戏实测的闭环控制系统。未来帧时间反馈与模型协作式让位尚未实现。
+
+## 许可与免责声明 / License and disclaimer
+
+- [第三方许可 / Third-party notices](THIRD_PARTY_NOTICES.md)
+- [免责声明 / Disclaimer](DISCLAIMER.md)
+- [项目许可证 / License](LICENSE)
+
+本项目为实验性资源准入工具，Windows 限额、GPU 真实行为和游戏性能尚未实机验证。不能保证帧率、显存隔离或避免 OOM。运行前应保存工作，先使用可丢弃的合成负载，确认配置和受管命令；不要将游戏或重要进程作为待管理任务。资源不足时可能终止受管任务并丢失未保存结果。仅在有权管理的设备和软件上使用。
