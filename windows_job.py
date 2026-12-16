@@ -1,0 +1,58 @@
+"""Windows-only job limits. No fallback to an unrestricted process."""
+import os, ctypes as C, subprocess, sys
+from pathlib import Path
+from ctypes import wintypes as W
+
+class Basic(C.Structure):
+    _fields_ = [('PerProcessUserTimeLimit',C.c_longlong),('PerJobUserTimeLimit',C.c_longlong),('LimitFlags',W.DWORD),('MinimumWorkingSetSize',C.c_size_t),('MaximumWorkingSetSize',C.c_size_t),('ActiveProcessLimit',W.DWORD),('Affinity',C.c_size_t),('PriorityClass',W.DWORD),('SchedulingClass',W.DWORD)]
+class IO(C.Structure):
+    _fields_ = [(n,C.c_ulonglong) for n in ('ReadOperationCount','WriteOperationCount','OtherOperationCount','ReadTransferCount','WriteTransferCount','OtherTransferCount')]
+class Extended(C.Structure):
+    _fields_ = [('BasicLimitInformation',Basic),('IoInfo',IO),('ProcessMemoryLimit',C.c_size_t),('JobMemoryLimit',C.c_size_t),('PeakProcessMemoryUsed',C.c_size_t),('PeakJobMemoryUsed',C.c_size_t)]
+class Rate(C.Structure):
+    _fields_ = [('ControlFlags',W.DWORD),('CpuRate',W.DWORD)]
+
+class WindowsJob:
+    def __init__(self,limits):
+        if os.name != 'nt': raise RuntimeError('Windows enforcement unavailable; use simulation only')
+        k = self.k = C.WinDLL('kernel32',use_last_error=True)
+        for name, args, ret in [
+            ('CreateJobObjectW',[C.c_void_p,W.LPCWSTR],W.HANDLE),
+            ('SetInformationJobObject',[W.HANDLE,C.c_int,C.c_void_p,W.DWORD],W.BOOL),
+            ('AssignProcessToJobObject',[W.HANDLE,W.HANDLE],W.BOOL),
+            ('OpenProcess',[W.DWORD,W.BOOL,W.DWORD],W.HANDLE),
+            ('TerminateJobObject',[W.HANDLE,W.UINT],W.BOOL),
+            ('CloseHandle',[W.HANDLE],W.BOOL)]:
+            f=getattr(k,name); f.argtypes=args; f.restype=ret
+        self.handle=k.CreateJobObjectW(None,None)
+        if not self.handle: raise C.WinError(C.get_last_error())
+        self.proc=None
+        try:
+            e=Extended(); e.BasicLimitInformation.LimitFlags=0x2000|0x200|0x20 # kill on close, job memory, priority
+            e.BasicLimitInformation.PriorityClass=0x4000 # BELOW_NORMAL_PRIORITY_CLASS
+            e.JobMemoryLimit=limits.memory_cap_mib*1024*1024
+            self._set(9,e)
+            self._set(15,Rate(0x1|0x4,limits.cpu_cap_pct*100))
+        except BaseException:
+            self.close(); raise
+    def _set(self,kind,v):
+        if not self.k.SetInformationJobObject(self.handle,kind,C.byref(v),C.sizeof(v)): raise C.WinError(C.get_last_error())
+    def start(self,command,env):
+        # Gate only reads stdin; actual model cannot start until assignment succeeds.
+        self.proc=subprocess.Popen([sys.executable,'-I','-S',str(Path(__file__).with_name('gate_worker.py')),*command],stdin=subprocess.PIPE,env=env,creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS)
+        try:
+            ph=self.k.OpenProcess(0x0100|0x0001,False,self.proc.pid) # SET_QUOTA | TERMINATE
+            if not ph: raise C.WinError(C.get_last_error())
+            try:
+                if not self.k.AssignProcessToJobObject(self.handle,ph): raise C.WinError(C.get_last_error())
+            finally: self.k.CloseHandle(ph)
+            self.proc.stdin.write(b'GO\n'); self.proc.stdin.close()
+        except BaseException:
+            self.proc.kill(); self.proc.wait(); self.close(); raise
+    def poll(self): return self.proc.poll()
+    def close(self):
+        if self.handle:
+            h=self.handle; self.handle=None
+            # Kill-on-close covers the whole assigned job, including descendants.
+            if not self.k.CloseHandle(h): raise C.WinError(C.get_last_error())
+        if self.proc is not None: self.proc.wait(timeout=10)
