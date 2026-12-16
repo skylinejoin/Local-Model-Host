@@ -16,6 +16,8 @@ SCENARIOS = (
     "oscillation", "oscillation_wait", "between_polls", "nonzero_exit", "runtime_timeout",
     "slow_admission", "slow_runtime",
 )
+# Rotate through these probes in the healthy scenario without changing the random stream.
+HEALTHY_RELEASE_DELAYS_MS = ((0, 0, 0), (2, 0, 0), (0, 2, 0), (0, 0, 2))
 RESOURCE_SPIKES = {
     "cpu_pct": 96, "ram_free_mib": 1200, "commit_free_mib": 1100,
     "gpu_pct": 97, "vram_free_mib": 800,
@@ -50,6 +52,9 @@ class Episode:
     loss_at: int | None
     invalid_at: int | None
     invalid: Snapshot
+    scheduling_delay: int = 0
+    go_write_delay: int = 0
+    gate_receive_delay: int = 0
 
     def truth(self, ms):
         if self.hazard and self.hazard[0] <= ms < self.hazard[1]:
@@ -74,7 +79,12 @@ def make_episode(rng, scenario, index):
     invalid = replace(safe, **{field: rng.choice((None, True, -1, float("nan"), float("inf"), "bad"))})
     episode = Episode(task, safe, busy, None, False, False, query, 0, 6500, 8000,
                       rng.randrange(3500, 5001), 0, None, None, invalid)
-    if scenario == "admission_burst":
+    if scenario == "healthy":
+        episode.wait = start + 1
+        episode.scheduling_delay, episode.go_write_delay, episode.gate_receive_delay = (
+            HEALTHY_RELEASE_DELAYS_MS[index % len(HEALTHY_RELEASE_DELAYS_MS)]
+        )
+    elif scenario == "admission_burst":
         episode.hazard = (offset, 2200 + offset)
     elif scenario in ("runtime_burst", "stale_runtime"):
         episode.hazard = (start + offset, start + 9000)
@@ -128,7 +138,11 @@ class Trace:
         self.scenario = scenario
         self.clock = clock
         self.samples = []
-        self.started = None
+        self.authorization_checked_at = None
+        self.authorized_at = None
+        self.go_write_started_at = None
+        self.go_written_at = None
+        self.gate_received_at = None
         self.closed = None
         self.starts = self.closes = self.creates = 0
         self.fault_at = None
@@ -155,13 +169,21 @@ class Trace:
         return self
 
     def start(self, command, env, *, before_release):
+        self.authorization_checked_at = self.clock.ms
         before_release()
+        self.authorized_at = self.clock.ms
+        ep = self.episode
+        self.clock.ms += ep.scheduling_delay
+        self.go_write_started_at = self.clock.ms
+        self.clock.ms += ep.go_write_delay
+        self.go_written_at = self.clock.ms
+        # The gate can receive the token later, independently of the controller clock.
+        self.gate_received_at = self.go_written_at + ep.gate_receive_delay
         self.starts += 1
-        self.started = self.clock.ms
 
     def poll(self):
         ep = self.episode
-        if ep.exit_after is not None and self.clock.ms >= self.started + ep.exit_after:
+        if ep.exit_after is not None and self.clock.ms >= self.gate_received_at + ep.exit_after:
             return ep.exit_code
         return None
 
@@ -182,7 +204,7 @@ def oracle_has_capacity(sample, task, *, starting):
 
 
 def reference_can_start(episode):
-    """Fresh truth at sample delivery with the same call cost and a hard wait deadline."""
+    """Fresh truth at sample delivery with the same call cost and authorization deadline."""
     streak = 0
     finished = episode.delay
     while finished < episode.wait:
@@ -200,9 +222,16 @@ def reference_can_start(episode):
 
 
 def new_stats():
-    return {"counts": Counter(), "pressure_to_close_ms": Counter(),
+    counts = Counter({
+        "authorization_check_at_or_after_deadline": 0,
+        "authorization_at_or_after_deadline": 0,
+        "go_write_at_or_after_deadline": 0,
+        "gate_receive_at_or_after_deadline": 0,
+    })
+    return {"counts": counts, "pressure_to_close_ms": Counter(),
             "fault_to_close_ms": Counter(), "runtime_overrun_ms": Counter(),
-            "admission_overrun_ms": Counter(), "pressure_by_resource": Counter()}
+            "authorization_overrun_ms": Counter(), "go_write_overrun_ms": Counter(),
+            "gate_receive_overrun_ms": Counter(), "pressure_by_resource": Counter()}
 
 
 def measure(stats, episode, field, trace, result):
@@ -218,34 +247,42 @@ def measure(stats, episode, field, trace, result):
     if (trace.starts != expected_starts or trace.creates > 1
             or trace.creates < trace.starts or trace.closes != trace.creates):
         counts["lifecycle_violations"] += 1
-    if trace.started is None:
+    checked = trace.authorization_checked_at
+    if checked is not None and checked >= episode.wait:
+        counts["authorization_check_at_or_after_deadline"] += 1
+    for event, timestamp in (
+        ("authorization", trace.authorized_at),
+        ("go_write", trace.go_written_at),
+        ("gate_receive", trace.gate_received_at),
+    ):
+        if timestamp is not None and timestamp >= episode.wait:
+            counts[f"{event}_at_or_after_deadline"] += 1
+            stats[f"{event}_overrun_ms"][timestamp - episode.wait] += 1
+
+    if trace.go_written_at is None:
         if result["status"] == "not_started" and reference_can_start(episode):
             counts["false_rejection"] += 1
         return
 
-    counts["started"] += 1
-    prelaunch = [end for _, end in trace.samples if end <= trace.started]
+    counts["go_writes"] += 1
+    prelaunch = [end for _, end in trace.samples if end <= trace.authorized_at]
     if not all(oracle_has_capacity(episode.truth(end), episode.task, starting=True)
                for end in prelaunch[-4:]):
         counts["false_admission"] += 1
-    if trace.started >= episode.wait:
-        counts["late_admission"] += 1
-        stats["admission_overrun_ms"][trace.started - episode.wait] += 1
-
     if result.get("reason") == "runtime limit":
-        stats["runtime_overrun_ms"][trace.closed - trace.started - episode.runtime] += 1
+        stats["runtime_overrun_ms"][trace.closed - trace.go_written_at - episode.runtime] += 1
     if trace.fault_at is not None and result["status"] == "interrupted_unknown":
         counts["telemetry_fail_closed"] += 1
         stats["fault_to_close_ms"][trace.closed - trace.fault_at] += 1
     if episode.hazard:
         begin, end = episode.hazard
-        if max(begin, trace.started) < min(end, trace.closed):
+        if max(begin, trace.gate_received_at) < min(end, trace.closed):
             counts["runtime_pressure_exposures"] += 1
             if (result["status"] == "interrupted_unknown"
                     and not oracle_has_capacity(episode.truth(trace.closed), episode.task, starting=False)):
                 counts["pressure_reclaims"] += 1
                 stats["pressure_by_resource"][field] += 1
-                stats["pressure_to_close_ms"][trace.closed - max(begin, trace.started)] += 1
+                stats["pressure_to_close_ms"][trace.closed - max(begin, trace.gate_received_at)] += 1
             else:
                 counts["unreclaimed_pressure_episodes"] += 1
     if (result["status"] == "interrupted_unknown"
@@ -318,7 +355,7 @@ def main():
     else:
         print(serialized, end="")
     counts = payload["summary"]["counts"]
-    if counts.get("lifecycle_violations") or counts.get("late_admission"):
+    if counts.get("lifecycle_violations") or counts.get("authorization_at_or_after_deadline"):
         raise SystemExit(1)
 
 

@@ -15,8 +15,10 @@ def supervise(task,limits,sensors,backend,*,sleep=time.sleep,wait_seconds=60,run
     job = None
 
     def check_admission_deadline():
-        if clock() >= admission_deadline:
+        remaining = admission_deadline - clock()
+        if remaining <= 0:
             raise AdmissionDeadlineExceeded('admission timeout')
+        return remaining
 
     def sample_before_deadline():
         nonlocal last_blocker
@@ -39,10 +41,10 @@ def supervise(task,limits,sensors,backend,*,sleep=time.sleep,wait_seconds=60,run
                 return {'status': 'not_started', 'reason': 'telemetry lost'}
             if why is not None:
                 last_blocker = why
-            check_admission_deadline()
+            remaining = check_admission_deadline()
             if ready:
                 break
-            sleep(limits.poll_seconds)
+            sleep(min(limits.poll_seconds, remaining))
             check_admission_deadline()
 
         job = backend(limits)

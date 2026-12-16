@@ -59,16 +59,45 @@ class WindowsJob:
         self.proc.stdin.close()
     def poll(self): return self.proc.poll()
     def close(self):
-        handle, self.handle = self.handle, None
-        proc, self.proc = self.proc, None
-        try:
+        errors = []
+        if self.handle:
             # Kill-on-close covers the whole assigned job, including descendants.
-            if handle and not self.k.CloseHandle(handle):
-                raise C.WinError(C.get_last_error())
-        finally:
-            if proc is not None:
+            try:
+                if not self.k.CloseHandle(self.handle):
+                    raise C.WinError(C.get_last_error())
+            except Exception as error:
+                errors.append(error)
+                # Closing failed. Try to stop the entire job and retain the handle for a retry.
                 try:
-                    if not proc.stdin.closed:
-                        proc.stdin.close()
-                finally:
+                    if not self.k.TerminateJobObject(self.handle, 1):
+                        raise C.WinError(C.get_last_error())
+                except Exception as error:
+                    errors.append(error)
+            else:
+                self.handle = None
+
+        proc = self.proc
+        if proc is not None:
+            try:
+                if not proc.stdin.closed:
+                    proc.stdin.close()
+            except Exception as error:
+                errors.append(error)
+            try:
+                try:
                     proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    # The gate may still be alive, including after a failed assignment.
+                    proc.kill()
+                    proc.wait(timeout=10)
+            except Exception as error:
+                errors.append(error)
+            else:
+                if proc.stdin.closed:
+                    self.proc = None
+
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            details = '\n'.join(str(error) for error in errors)
+            raise RuntimeError(f'Windows Job cleanup failed\n{details}') from errors[0]

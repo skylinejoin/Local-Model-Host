@@ -4,10 +4,12 @@ import sys
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from random import Random
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from policy import Limits, Snapshot, Task, pressure
+from resource_stress import Clock as StressClock, Trace, make_episode, measure, new_stats
 from run import supervise
 from telemetry import Sensors
 from test_policy import Clock, GOOD, Job, Sensor
@@ -180,6 +182,18 @@ class AdmissionDeadlineTests(unittest.TestCase):
         self.sensor.sample.assert_called_once_with()
         self.backend.assert_not_called()
 
+    def test_admission_sleep_is_capped_by_remaining_budget(self):
+        self.sensor.sample.side_effect = self.timed_sample(4.75)
+        sleep = Mock(wraps=self.clock.sleep)
+        result = supervise(
+            self.task, self.limits, self.sensor, self.backend,
+            sleep=sleep, clock=self.clock, wait_seconds=5,
+        )
+        self.assert_timeout(result)
+        sleep.assert_called_once_with(0.25)
+        self.sensor.sample.assert_called_once_with()
+        self.backend.assert_not_called()
+
     def test_job_creation_exhausts_deadline(self):
         self.sensor.sample.return_value = GOOD
 
@@ -258,6 +272,137 @@ class AdmissionDeadlineTests(unittest.TestCase):
 
     def test_windows_gate_releases_just_before_deadline(self):
         self.run_mock_windows_job(1, 2.999, allow=True)
+
+
+class ReleaseTimingTests(unittest.TestCase):
+    def run_episode(self, *, scheduling=0, write=0, receive=0, preparation=0):
+        episode, field = make_episode(Random(1), "healthy", 0)
+        episode.scheduling_delay = scheduling
+        episode.go_write_delay = write
+        episode.gate_receive_delay = receive
+        clock = StressClock()
+        trace = Trace(episode, "healthy", clock)
+        start = trace.start
+
+        def prepare_gate(command, env, *, before_release):
+            clock.ms += preparation
+            start(command, env, before_release=before_release)
+
+        trace.start = prepare_gate
+        result = supervise(
+            episode.task, Limits(), trace, trace.backend, sleep=clock.sleep, clock=clock,
+            wait_seconds=episode.wait / 1000,
+        )
+        stats = new_stats()
+        measure(stats, episode, field, trace, result)
+        return episode.wait, trace, result, stats
+
+    def test_post_authorization_delays_cross_deadline_separately(self):
+        for delays, expected in (
+            ({"scheduling": 2}, (-1, 1, 1)),
+            ({"write": 2}, (-1, 1, 1)),
+            ({"receive": 2}, (-1, -1, 1)),
+            ({"write": 1}, (-1, 0, 0)),
+            ({}, (-1, -1, -1)),
+        ):
+            with self.subTest(delays=delays):
+                deadline, trace, result, stats = self.run_episode(**delays)
+                self.assertEqual(result["status"], "completed")
+                self.assertEqual(trace.authorization_checked_at, trace.authorized_at)
+                self.assertEqual(trace.go_write_started_at, trace.authorized_at + delays.get("scheduling", 0))
+                self.assertEqual(
+                    (trace.authorized_at - deadline, trace.go_written_at - deadline,
+                     trace.gate_received_at - deadline), expected,
+                )
+                for event, offset in zip(("authorization", "go_write", "gate_receive"), expected):
+                    self.assertEqual(stats["counts"][f"{event}_at_or_after_deadline"], int(offset >= 0))
+                    self.assertEqual(dict(stats[f"{event}_overrun_ms"]), {offset: 1} if offset >= 0 else {})
+
+    def test_final_authorization_check_at_or_after_deadline_is_denied(self):
+        for preparation in (1, 2):
+            with self.subTest(preparation=preparation):
+                deadline, trace, result, stats = self.run_episode(preparation=preparation)
+                self.assertEqual(result, {"status": "not_started", "reason": "admission timeout"})
+                self.assertEqual(trace.authorization_checked_at, deadline + preparation - 1)
+                self.assertIsNone(trace.authorized_at)
+                self.assertIsNone(trace.go_write_started_at)
+                self.assertIsNone(trace.go_written_at)
+                self.assertIsNone(trace.gate_received_at)
+                self.assertEqual(stats["counts"]["authorization_check_at_or_after_deadline"], 1)
+                self.assertEqual(stats["counts"]["authorization_at_or_after_deadline"], 0)
+                self.assertEqual((trace.starts, trace.closes), (0, 1))
+
+
+class WindowsJobCleanupTests(unittest.TestCase):
+    def setUp(self):
+        self.job = WindowsJob.__new__(WindowsJob)
+        self.job.handle = 11
+        self.job.k = Mock()
+        self.proc = self.job.proc = Mock()
+        self.proc.stdin.closed = False
+        self.proc.stdin.close.side_effect = lambda: setattr(self.proc.stdin, "closed", True)
+        self.native_error = OSError("CloseHandle failed")
+        win_error = patch("windows_job.C.WinError", return_value=self.native_error, create=True)
+        last_error = patch("windows_job.C.get_last_error", return_value=6, create=True)
+        self.win_error = win_error.start()
+        self.addCleanup(win_error.stop)
+        last_error.start()
+        self.addCleanup(last_error.stop)
+
+    def test_failed_close_terminates_job_and_retries_only_retained_handle(self):
+        self.job.k.CloseHandle.side_effect = (False, True)
+        with self.assertRaises(OSError) as caught:
+            self.job.close()
+        self.assertIs(caught.exception, self.native_error)
+        self.win_error.assert_called_once_with(6)
+        self.job.k.TerminateJobObject.assert_called_once_with(11, 1)
+        self.assertEqual(self.job.handle, 11)
+        self.assertIsNone(self.job.proc)
+
+        self.job.close()
+        self.job.close()
+        self.assertIsNone(self.job.handle)
+        self.assertEqual([call.args for call in self.job.k.CloseHandle.call_args_list], [(11,), (11,)])
+        self.proc.stdin.close.assert_called_once_with()
+        self.proc.wait.assert_called_once_with(timeout=10)
+
+    def test_failed_close_and_failed_termination_preserve_both_errors(self):
+        self.job.k.CloseHandle.return_value = False
+        self.job.k.TerminateJobObject.return_value = False
+        self.win_error.side_effect = (self.native_error, OSError("TerminateJobObject failed"))
+        with self.assertRaisesRegex(RuntimeError, "CloseHandle failed\nTerminateJobObject failed") as caught:
+            self.job.close()
+        self.assertIs(caught.exception.__cause__, self.native_error)
+        self.assertEqual(self.job.handle, 11)
+        self.proc.wait.assert_called_once_with(timeout=10)
+
+    def test_wait_timeout_kills_gate_and_reaps_it(self):
+        self.proc.wait.side_effect = (subprocess.TimeoutExpired("gate", 10), 1)
+        self.job.close()
+        self.job.close()
+        self.assertIsNone(self.job.proc)
+        self.proc.kill.assert_called_once_with()
+        self.assertEqual([call.kwargs for call in self.proc.wait.call_args_list], [{"timeout": 10}] * 2)
+        self.job.k.CloseHandle.assert_called_once_with(11)
+
+    def test_repeated_wait_timeout_retains_process_for_retry(self):
+        first = subprocess.TimeoutExpired("gate", 10)
+        second = subprocess.TimeoutExpired("gate", 10)
+        self.proc.wait.side_effect = (first, second, 1)
+        with self.assertRaises(subprocess.TimeoutExpired) as caught:
+            self.job.close()
+        self.assertIs(caught.exception, second)
+        self.assertIs(caught.exception.__context__, first)
+        self.assertIs(self.job.proc, self.proc)
+        self.assertIsNone(self.job.handle)
+
+        self.job.close()
+        self.job.close()
+        self.assertIsNone(self.job.proc)
+        self.proc.kill.assert_called_once_with()
+        self.proc.stdin.close.assert_called_once_with()
+        self.assertEqual(self.proc.wait.call_count, 3)
+        self.job.k.CloseHandle.assert_called_once_with(11)
 
 
 class TelemetryAdapterTests(unittest.TestCase):
