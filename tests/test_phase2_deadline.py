@@ -85,7 +85,10 @@ class DeadlineV1Tests(unittest.TestCase):
         self.assertEqual(read_frame(io.BytesIO(out.getvalue())), {'v': 1})
 
     def test_spawn_failure_is_typed(self):
-        reply, _, _ = self.gate(iter((9, 9)), spawn=Mock(side_effect=FileNotFoundError(2, 'not found')))
+        # A Windows CreateProcess failure carries a native winerror. Populate it
+        # explicitly so this synthetic exception matches the platform contract.
+        error = FileNotFoundError(2, 'not found', None, 2)
+        reply, _, _ = self.gate(iter((9, 9)), spawn=Mock(side_effect=error))
         self.assertEqual((reply['status'], reply['error_code']), ('SPAWN_FAILED', 2))
 
     def test_late_creation_return_is_unknown(self):

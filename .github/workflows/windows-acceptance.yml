@@ -26,6 +26,7 @@ jobs:
       - name: Regression
         run: python -m unittest discover -s tests -v
       - name: Dry-run (no application)
+        if: ${{ !cancelled() }}
         run: python run.py config.example.json
       - name: Run native Windows acceptance
         if: ${{ !cancelled() }}

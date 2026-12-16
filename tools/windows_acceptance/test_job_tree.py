@@ -14,6 +14,10 @@ def test(directory, evidence):
         parent = job.watch(ack["pid"])
         child_event = until(lambda: events(directory, "descendant-created"), 4, "no descendant creation event")[0]
         child = job.watch(child_event["child_pid"])
+        child_events = until(lambda: [e for e in events(directory, "app") if e["role"] == "descendant"],
+                             4, "descendant startup evidence not published")
+        require(len(child_events) == 1 and child_events[0]["reporter_pid"] == child.pid,
+                "descendant identity not proved by independent fixture output")
         live = job.native.pids(job.handle)
         evidence["members_before_parent_exit"] = live
         require(set(live) == {job.proc.pid, parent.pid, child.pid}, f"incomplete Job membership: {live}")
@@ -22,9 +26,6 @@ def test(directory, evidence):
         evidence["gate_returncode"] = code
         require(code == 0 and parent.exited() and events(directory, "parent-exit"),
                 "parent did not exit normally")
-        child_events = [e for e in events(directory, "app") if e["role"] == "descendant"]
-        require(len(child_events) == 1 and child_events[0]["reporter_pid"] == child.pid,
-                "descendant identity not proved by independent fixture output")
         active = job.accounting()
         evidence["accounting_after_parent_exit"] = active
         require(not child.exited() and active["active"] == 1 and job.native.pids(job.handle) == [child.pid],
