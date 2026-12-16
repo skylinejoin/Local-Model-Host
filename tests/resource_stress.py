@@ -142,6 +142,7 @@ class Trace:
         self.authorized_at = None
         self.go_write_started_at = None
         self.go_written_at = None
+        self.gate_receive_due = None
         self.gate_received_at = None
         self.closed = None
         self.starts = self.closes = self.creates = 0
@@ -178,16 +179,23 @@ class Trace:
         self.clock.ms += ep.go_write_delay
         self.go_written_at = self.clock.ms
         # The gate can receive the token later, independently of the controller clock.
-        self.gate_received_at = self.go_written_at + ep.gate_receive_delay
+        self.gate_receive_due = self.go_written_at + ep.gate_receive_delay
         self.starts += 1
 
+    def observe_gate_receipt(self):
+        if self.gate_receive_due is not None and self.clock.ms >= self.gate_receive_due:
+            self.gate_received_at = self.gate_receive_due
+
     def poll(self):
+        self.observe_gate_receipt()
         ep = self.episode
-        if ep.exit_after is not None and self.clock.ms >= self.gate_received_at + ep.exit_after:
+        if (self.gate_received_at is not None and ep.exit_after is not None
+                and self.clock.ms >= self.gate_received_at + ep.exit_after):
             return ep.exit_code
         return None
 
     def close(self):
+        self.observe_gate_receipt()
         self.closes += 1
         self.closed = self.clock.ms
 
@@ -274,7 +282,7 @@ def measure(stats, episode, field, trace, result):
     if trace.fault_at is not None and result["status"] == "interrupted_unknown":
         counts["telemetry_fail_closed"] += 1
         stats["fault_to_close_ms"][trace.closed - trace.fault_at] += 1
-    if episode.hazard:
+    if episode.hazard and trace.gate_received_at is not None:
         begin, end = episode.hazard
         if max(begin, trace.gate_received_at) < min(end, trace.closed):
             counts["runtime_pressure_exposures"] += 1

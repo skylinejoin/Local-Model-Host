@@ -13,7 +13,7 @@ from resource_stress import Clock as StressClock, Trace, make_episode, measure, 
 from run import supervise
 from telemetry import Sensors
 from test_policy import Clock, GOOD, Job, Sensor
-from windows_job import WindowsJob
+from windows_job import CleanupError, WindowsJob
 
 
 class ResourcePolicyTests(unittest.TestCase):
@@ -275,11 +275,12 @@ class AdmissionDeadlineTests(unittest.TestCase):
 
 
 class ReleaseTimingTests(unittest.TestCase):
-    def run_episode(self, *, scheduling=0, write=0, receive=0, preparation=0):
+    def run_episode(self, *, scheduling=0, write=0, receive=0, preparation=0, run_seconds=300):
         episode, field = make_episode(Random(1), "healthy", 0)
         episode.scheduling_delay = scheduling
         episode.go_write_delay = write
         episode.gate_receive_delay = receive
+        episode.runtime = round(run_seconds * 1000)
         clock = StressClock()
         trace = Trace(episode, "healthy", clock)
         start = trace.start
@@ -291,7 +292,7 @@ class ReleaseTimingTests(unittest.TestCase):
         trace.start = prepare_gate
         result = supervise(
             episode.task, Limits(), trace, trace.backend, sleep=clock.sleep, clock=clock,
-            wait_seconds=episode.wait / 1000,
+            wait_seconds=episode.wait / 1000, run_seconds=episode.runtime / 1000,
         )
         stats = new_stats()
         measure(stats, episode, field, trace, result)
@@ -331,6 +332,19 @@ class ReleaseTimingTests(unittest.TestCase):
                 self.assertEqual(stats["counts"]["authorization_check_at_or_after_deadline"], 1)
                 self.assertEqual(stats["counts"]["authorization_at_or_after_deadline"], 0)
                 self.assertEqual((trace.starts, trace.closes), (0, 1))
+
+    def test_runtime_expires_before_delayed_gate_receipt(self):
+        _, trace, result, stats = self.run_episode(receive=2000, run_seconds=1)
+        self.assertEqual(result, {"status": "interrupted_unknown", "reason": "runtime limit"})
+        sample_start, sample_end = trace.samples[-1]
+        self.assertEqual(sample_start, trace.go_written_at)
+        sample_cost = sample_end - sample_start
+        # The next runtime check follows the sample and the existing one-second poll sleep.
+        self.assertEqual(trace.closed, trace.go_written_at + sample_cost + 1000)
+        self.assertLess(trace.closed, trace.gate_receive_due)
+        self.assertIsNone(trace.gate_received_at)
+        self.assertEqual(stats["runtime_overrun_ms"], {sample_cost: 1})
+        self.assertEqual(stats["counts"]["gate_receive_at_or_after_deadline"], 0)
 
 
 class WindowsJobCleanupTests(unittest.TestCase):
@@ -403,6 +417,72 @@ class WindowsJobCleanupTests(unittest.TestCase):
         self.proc.stdin.close.assert_called_once_with()
         self.assertEqual(self.proc.wait.call_count, 3)
         self.job.k.CloseHandle.assert_called_once_with(11)
+
+    def test_failed_stdin_close_retains_process_even_after_successful_wait(self):
+        pipe_error = OSError("stdin close failed")
+        self.proc.stdin.close.side_effect = pipe_error
+        with self.assertRaises(OSError) as caught:
+            self.job.close()
+        self.assertIs(caught.exception, pipe_error)
+        self.assertIs(self.job.proc, self.proc)
+        self.assertIsNone(self.job.handle)
+        self.proc.wait.assert_called_once_with(timeout=10)
+
+        self.proc.stdin.close.side_effect = lambda: setattr(self.proc.stdin, "closed", True)
+        self.job.close()
+        self.assertIsNone(self.job.proc)
+        self.job.k.CloseHandle.assert_called_once_with(11)
+
+    def supervise_to_cleanup_failure(self):
+        clock = Clock()
+        with patch.object(self.job, "start", side_effect=lambda *args, before_release: before_release()):
+            with self.assertRaises(CleanupError) as caught:
+                supervise(
+                    Task("cleanup", ["unused"]), Limits(stable_samples=1), Sensor(GOOD),
+                    lambda _: self.job, clock=clock, sleep=clock.sleep,
+                )
+        return caught.exception
+
+    def test_supervisor_completion_exposes_job_for_cleanup_retry(self):
+        self.proc.poll.return_value = 0
+        self.job.k.CloseHandle.side_effect = (False, True)
+        self.job.k.TerminateJobObject.return_value = False
+        terminate_error = OSError("TerminateJobObject failed")
+        self.win_error.side_effect = (self.native_error, terminate_error)
+
+        failure = self.supervise_to_cleanup_failure()
+        self.proc.poll.assert_called_once_with()
+        self.assertIs(failure.job, self.job)
+        self.assertEqual(failure.job.handle, 11)
+        self.assertTrue(failure.cleanup_pending)
+        self.assertIsNone(failure.task_error)
+        self.assertIn(str(self.native_error), str(failure.cleanup_error))
+        self.assertIn(str(terminate_error), str(failure.cleanup_error))
+        self.job.k.TerminateJobObject.assert_called_once_with(11, 1)
+
+        self.assertTrue(failure.retry_cleanup())
+        self.assertFalse(failure.cleanup_pending)
+        self.assertIsNone(failure.job.handle)
+        self.assertEqual(self.job.k.CloseHandle.call_count, 2)
+        self.proc.wait.assert_called_once_with(timeout=10)
+
+    def test_supervisor_preserves_task_error_and_bounds_failed_retry(self):
+        task_error = RuntimeError("poll failed")
+        self.proc.poll.side_effect = task_error
+        self.job.k.CloseHandle.return_value = False
+
+        failure = self.supervise_to_cleanup_failure()
+        self.assertIs(failure.task_error, task_error)
+        self.assertIs(failure.cleanup_error, self.native_error)
+        self.assertIs(failure.job, self.job)
+        self.assertFalse(failure.retry_cleanup())
+        self.assertIs(failure.retry_error, self.native_error)
+        self.assertTrue(failure.cleanup_pending)
+        self.assertEqual(failure.job.handle, 11)
+        with self.assertRaisesRegex(RuntimeError, "retry already attempted"):
+            failure.retry_cleanup()
+        self.assertEqual(self.job.k.CloseHandle.call_count, 2)
+        self.proc.wait.assert_called_once_with(timeout=10)
 
 
 class TelemetryAdapterTests(unittest.TestCase):

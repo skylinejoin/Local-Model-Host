@@ -119,3 +119,9 @@ GO 写入和 gate 接收的超期样本均晚 1 ms，来自人为注入的延迟
 50 项单元测试通过，其中保留前一提交的 43 项。新增测试覆盖句柄关闭失败、备用终止失败、进程等待超时和重试、重复关闭、各放行时点以及剩余 sleep 预算。清理路径使用模拟的 Windows API 调用，未进行 Windows 实机验证。`compileall` 和 `git diff --check` 均通过。
 
 两次批跑的 JSON 逐字节一致，共 17,906 字节，SHA-256 为 `857fdc009f02cdbedaae184fba461e1ed17e5b7c2af1295bfdf5041d0ed07b02`。
+
+### 第一阶段最终审查修复
+
+运行预算从控制器完成 GO 交接时起算，即 `job.start()` 返回后的单调时钟时刻。Windows 后端在写完 GO 并关闭写端后返回。gate 消费 GO 前的延迟会占用运行预算，实际应用可能还未启动就触发运行超时。新增虚拟时钟测试让 gate 接收延迟超过运行时限，验证 supervisor 在接收前开始清理。
+
+清理失败时，`CleanupError` 持有 Job 对象，并分别保存 `task_error` 和 `cleanup_error`。调用方可检查 `cleanup_pending`，并通过 `retry_cleanup()` 重试一次。重试失败可读取 `retry_error`，Job 对象及尚未清理的资源仍可检查。命令行会执行一次有界重试，并以退出码 2 报告此次执行发生过清理失败。

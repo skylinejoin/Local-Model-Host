@@ -3,6 +3,38 @@ import os, ctypes as C, subprocess, sys
 from pathlib import Path
 from ctypes import wintypes as W
 
+class CleanupError(RuntimeError):
+    """Own a job with incomplete cleanup and allow one recovery attempt."""
+
+    def __init__(self, job, cleanup_error, task_error=None):
+        super().__init__(f'Job cleanup failed: {cleanup_error}')
+        self.job = job
+        self.cleanup_error = cleanup_error
+        self.task_error = task_error
+        self.cleanup_pending = True
+        self.retry_attempted = False
+        self.retry_error = None
+
+    def retry_cleanup(self):
+        if self.retry_attempted:
+            raise RuntimeError('Job cleanup retry already attempted')
+        self.retry_attempted = True
+        try:
+            self.job.close()
+        except BaseException as error:
+            self.retry_error = error
+            return False
+        self.cleanup_pending = False
+        return True
+
+
+def close_job(job, task_error=None):
+    try:
+        job.close()
+    except BaseException as cleanup_error:
+        raise CleanupError(job, cleanup_error, task_error) from cleanup_error
+
+
 class Basic(C.Structure):
     _fields_ = [('PerProcessUserTimeLimit',C.c_longlong),('PerJobUserTimeLimit',C.c_longlong),('LimitFlags',W.DWORD),('MinimumWorkingSetSize',C.c_size_t),('MaximumWorkingSetSize',C.c_size_t),('ActiveProcessLimit',W.DWORD),('Affinity',C.c_size_t),('PriorityClass',W.DWORD),('SchedulingClass',W.DWORD)]
 class IO(C.Structure):
@@ -33,8 +65,9 @@ class WindowsJob:
             e.JobMemoryLimit=limits.memory_cap_mib*1024*1024
             self._set(9,e)
             self._set(15,Rate(0x1|0x4,limits.cpu_cap_pct*100))
-        except BaseException:
-            self.close(); raise
+        except BaseException as task_error:
+            close_job(self, task_error)
+            raise
     def _set(self,kind,v):
         if not self.k.SetInformationJobObject(self.handle,kind,C.byref(v),C.sizeof(v)): raise C.WinError(C.get_last_error())
     def start(self, command, env, *, before_release):
