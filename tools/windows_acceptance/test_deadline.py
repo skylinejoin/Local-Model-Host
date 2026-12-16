@@ -1,53 +1,8 @@
 """Deadline tests: real IPC, actual Spawn count, explicit synthetic equality case."""
 import time
 
-from harness import check_clean, observed_job, require
+from harness import capture_live_members, check_clean, observed_job, require
 from test_processes import command, events, publish, until
-
-
-def capture_live_members(job, directory, evidence, created):
-    """Capture every live venv launcher and interpreter before allowing exit."""
-    gate_start = until(lambda: events(directory, "gate-start"),
-                       3, "Gate interpreter did not publish its identity")[0]
-    gate_worker_pid = gate_start["reporter_pid"]
-    expected = {job.proc.pid, gate_worker_pid}
-
-    if gate_worker_pid != job.proc.pid:
-        require(gate_start["reporter_ppid"] == job.proc.pid,
-                "Gate interpreter is not a child of the Popen process")
-
-    if created:
-        spawn = until(lambda: events(directory, "spawn-return"),
-                      3, "Gate did not report application Popen")[0]
-        app = until(lambda: events(directory, "app"),
-                    3, "application interpreter did not publish its identity")[0]
-        app_launcher_pid = spawn["child_pid"]
-        app_worker_pid = app["reporter_pid"]
-        require(spawn["reporter_pid"] == gate_worker_pid,
-                "application Popen was not issued by the observed Gate process")
-        if app_worker_pid != app_launcher_pid:
-            require(app["reporter_ppid"] == app_launcher_pid,
-                    "application interpreter is not a child of its Popen process")
-        expected.update((app_launcher_pid, app_worker_pid))
-
-    live = job.native.pids(job.handle)
-    require(set(live) == expected,
-            f"live Job membership differs from observed launcher/interpreter PIDs: "
-            f"expected {sorted(expected)}, got {live}")
-
-    for pid in sorted(expected):
-        job.watch(pid)
-
-    accounting = job.accounting()
-    require(accounting["active"] == len(expected),
-            f"ActiveProcesses does not match live process identities: {accounting}")
-    require(accounting["total"] == len(expected),
-            f"TotalProcesses does not match independently observed identities: {accounting}")
-
-    evidence["expected_member_pids"] = sorted(expected)
-    evidence["members_during_execution"] = live
-    evidence["accounting_during_execution"] = accounting
-    return len(expected)
 
 
 def exercise(directory, evidence, scenario, expected, replay=None):
@@ -71,7 +26,10 @@ def exercise(directory, evidence, scenario, expected, replay=None):
         require(result["status"] == expected, f"expected {expected}, got {result}")
 
         created = expected == "CREATED"
-        member_count = capture_live_members(job, directory, evidence, created)
+        if created:
+            capture_live_members(job, "short", app_launcher=result["pid"])
+        else:
+            capture_live_members(job)
 
         # The short application is held until all of its actual Windows processes
         # have been opened, identified and checked for Job membership.
@@ -86,49 +44,62 @@ def exercise(directory, evidence, scenario, expected, replay=None):
         gate_code = job.proc.wait(timeout=4)
         evidence["gate_returncode"] = gate_code
 
-    check_clean(evidence, member_count)
+    check_clean(evidence)
     spawned = events(directory, "spawn-return")
+    spawn_began = events(directory, "spawn-begin")
     app = events(directory, "app")
-    began, sent, read = (events(directory, key)
-                         for key in ("go-begin", "go-end", "gate-read"))
+    attempts, writes, sent, read, faults = (events(directory, key) for key in
+                                           ("go-attempt", "go-write", "go-end", "gate-read", "go-write-fault"))
     d = evidence["deadline_ns"]
     evidence["application_actually_created"] = bool(spawned)
-    evidence["go_send_begin_ns"] = began[0]["monotonic_ns"] if began else None
-    evidence["go_sent_ns"] = sent[0]["monotonic_ns"] if sent else None
+    evidence["go_send_begin_ns"] = min(e["monotonic_ns"] for e in writes) if writes else None
+    evidence["go_sent_ns"] = max(e["completed_ns"] for e in writes) if sent and writes else None
     evidence["gate_received_ns"] = read[0]["monotonic_ns"] if read else None
     evidence["gate_received_deadline_ns"] = read[0]["deadline_ns"] if read else None
-    require(len(spawned) == len(app) == int(created),
+    evidence["spawn_call_ns"] = spawn_began[0]["monotonic_ns"] if spawn_began else None
+    evidence["spawn_return_ns"] = spawned[0]["monotonic_ns"] if spawned else None
+    require(len(spawn_began) == len(spawned) == len(app) == int(created),
             "native Spawn/start count disagrees with verdict")
     require(gate_code == (0 if created else 125),
             f"unexpected Gate return code {gate_code}")
-    require(len(began) == 1, "writer invocation not captured exactly once")
+    require(len(attempts) == 1 and evidence["authorized_ns"] < d, "missing in-time parent authorization")
     if scenario == "delayed_go":
-        require(not sent and not read, "expired writer sent a GO or Gate received one")
+        require(not writes and not sent and not read, "expired writer sent a GO or Gate received one")
+        require(len(faults) == 1 and faults[0]["error_type"] == "TimeoutError"
+                and faults[0]["monotonic_ns"] >= d, "writer did not observe the injected deadline")
     else:
-        require(len(sent) == len(read) == 1,
+        require(writes and all(w["byte_count"] > 0 for w in writes) and not faults
+                and len(sent) == len(read) == 1,
                 "missing or duplicate complete wire evidence")
         require(
-            began[0]["monotonic_ns"] < d
-            and read[0]["deadline_ns"] == began[0]["frame"]["deadline_ns"],
+            evidence["authorized_ns"] <= evidence["go_send_begin_ns"] <= evidence["go_sent_ns"] < d
+            and read[0]["deadline_ns"] == attempts[0]["frame"]["deadline_ns"],
             "GO timeline/identity mismatch"
         )
+    if created:
+        require(evidence["gate_received_ns"] <= evidence["spawn_call_ns"] <= evidence["spawn_return_ns"] < d,
+                "application did not complete process creation within the observed Deadline")
     checks = events(directory, "gate-clock")
     if scenario == "exact":
-        require(len(checks) == 1 and checks[0]["checked_ns"] == d,
+        require(len(checks) == 1 and checks[0]["checked_ns"] == d
+                and result.get("reason") == "admission timeout",
                 "Gate did not test exactly D")
         evidence["clock_mode"] = "one test-only override: now == D"
     if scenario == "delayed_gate":
         require(len(checks) == 1 and checks[0]["checked_ns"] > d,
                 "Gate was not delayed past D")
-        require(sent[0]["monotonic_ns"] < d,
-                "not a Gate delay: GO did not complete before D")
+        require(evidence["gate_received_ns"] < d and result.get("reason") == "admission timeout",
+                "Gate did not receive GO in time and then reject after the injected delay")
     if scenario == "duplicate":
         require(sent[0]["writes"] == 2,
                 "second full frame did not enter the pipe")
     if scenario == "replay":
-        require(result.get("reason") == "invalid authorization" and not checks,
+        frame = attempts[0]["frame"]
+        identity = evidence["gate_identity"][0]
+        require((frame["epoch"], frame["attempt"]) != (identity["epoch"], identity["attempt"])
+                and result.get("reason") == "invalid authorization" and not checks,
                 "old GO was not rejected by identity ahead of the clock check")
-    return began[0]["frame"] if began else None
+    return attempts[0]["frame"]
 
 
 def test(directory, evidence):

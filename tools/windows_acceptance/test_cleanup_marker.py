@@ -71,7 +71,7 @@ def restart_probe(directory):
 
 
 def test(directory, evidence):
-    from harness import ObservedJob, check_clean, observed_job, require
+    from harness import ObservedJob, capture_live_members, check_clean, observed_job, require
 
     # Never create or delete the user's actual marker, including on error.
     state = directory / "state"
@@ -86,7 +86,7 @@ def test(directory, evidence):
         def create(limits):
             row["marker_existed_before_job_creation"] = marker.is_file()
             require(row["marker_existed_before_job_creation"], "live CLI did not create the marker")
-            job = ObservedJob(limits, location, row)
+            job = ObservedJob(limits, location, row, "marker")
             jobs.append(job)
             return job
 
@@ -100,7 +100,7 @@ def test(directory, evidence):
                     row["test_only_rescue_attempt"] = True
                     row["inject_cleanup_failure"] = False
                     job.close()  # Genuine owned-Job cleanup. Do NOT clear marker here.
-        check_clean(row, 2)
+        check_clean(row)
         return row
 
     normal = attempt("normal")
@@ -118,18 +118,20 @@ def test(directory, evidence):
     require(current["exit_code"] == 2 and "cleanup is unconfirmed" in current["stderr"]
             and marker.is_file(), "existing marker failed to block live admission")
     probe = evidence["new_controller"] = {}
-    with observed_job(directory, probe) as job:
+    with observed_job(directory, probe, "restart") as job:
         first = job.start(command(directory, "restart"), None,
                           before_release=lambda: time.monotonic_ns() + 6_000_000_000)
         ack = first or until(job.startup_result, 4, "no restart probe startup acknowledgement")
         require(ack["status"] == "CREATED", f"could not start isolated restart probe: {ack}")
+        capture_live_members(job, "restart", app_launcher=ack["pid"])
+        result = until(lambda: events(directory, "restart-result"), 4, "new controller did not report marker check")
+        publish(directory, "continue-restart")
         require(job.proc.wait(timeout=6) == 0, "new controller did not reject the retained marker")
-        result = events(directory, "restart-result")
-        require(len(result) == 1 and result[0]["reporter_pid"] == ack.get("pid")
+        require(len(result) == 1 and result[0]["reporter_pid"] == probe["process_roles"]["application"]["interpreter_pid"]
                 and not events(directory, "unexpected-backend") and marker.is_file(),
                 "restart result ambiguous or changed persistent marker")
         probe["cli"] = result[0]["result"]
-    check_clean(probe, 2)
+    check_clean(probe)
 
     # Simulate operator-approved recovery only after the failed job's rescue was independently confirmed.
     marker.unlink()

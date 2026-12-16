@@ -15,8 +15,8 @@ DEADLINE_SCENARIOS = {
 }
 
 
-def publish(directory, prefix, **data):
-    now = time.monotonic_ns()
+def publish(directory, prefix, *, timestamp_ns=None, **data):
+    now = time.monotonic_ns() if timestamp_ns is None else timestamp_ns
     # monotonic_ns can return the same value for back-to-back calls on Windows.
     # A UUID keeps evidence filenames unique without weakening atomic publication.
     name = f"{prefix}-{os.getpid()}-{now}-{uuid.uuid4().hex}"
@@ -33,8 +33,9 @@ def publish(directory, prefix, **data):
 
 
 def events(directory, prefix):
-    return [json.loads(p.read_text(encoding="utf-8"))
+    rows = [json.loads(p.read_text(encoding="utf-8"))
             for p in sorted(directory.glob(f"{prefix}-*.json"))]
+    return [row for row in rows if prefix == "*" or row["event"] == prefix]
 
 
 def until(predicate, seconds, label):
@@ -54,6 +55,8 @@ def command(directory, role):
 def operate(role, directory):
     if role == "exit125":
         publish(directory, "app", role=role)
+        until(lambda: events(directory, "continue-exit125"), 8, "exit-125 observer did not release application")
+        publish(directory, "app-exit", role=role, exit_code=125)
         return 125
     if role == "short":
         publish(directory, "app", role=role)
@@ -83,9 +86,12 @@ def operate(role, directory):
         publish(directory, "parent-exit", child_pid=child.pid)
         return 0
     if role == "restart":
+        publish(directory, "app", role=role)
         sys.path.insert(0, str(HERE))
         from test_cleanup_marker import restart_probe
-        return restart_probe(directory)
+        result = restart_probe(directory)
+        until(lambda: events(directory, "continue-restart"), 8, "restart observer did not release application")
+        return result
     raise ValueError("unknown fixture role: " + role)
 
 
@@ -95,11 +101,7 @@ def traced_gate(directory, scenario, epoch, attempt, handle, separator, *args):
     sys.path.insert(0, str(ROOT))
     import gate_worker
 
-    allowed = {
-        tuple(command(directory, "short")),
-        tuple(command(directory, "hold")),
-        tuple(command(directory, "tree")),
-    }
+    allowed = {tuple(command(directory, role)) for role in ("short", "hold", "tree", "exit125", "restart")}
     if separator != "--" or tuple(args) not in allowed:
         raise ValueError("Gate can only spawn a built-in acceptance fixture")
 
@@ -119,7 +121,7 @@ def traced_gate(directory, scenario, epoch, attempt, handle, separator, *args):
         deadline = fields["deadline_ns"]
         publish(directory, "gate-read", deadline_ns=deadline)
         if scenario == "delayed_gate":
-            until(lambda: time.monotonic_ns() >= deadline,
+            until(lambda: time.monotonic_ns() > deadline,
                   5, "delay did not cross deadline")
         return fields
 
@@ -131,13 +133,16 @@ def traced_gate(directory, scenario, epoch, attempt, handle, separator, *args):
 
     with os.fdopen(fd, "wb", buffering=0) as outgoing:
         def spawn(*spawn_args, **kwargs):
+            before = time.monotonic_ns()
             proc = subprocess.Popen(*spawn_args, **kwargs)
-            publish(directory, "spawn-return", child_pid=proc.pid)
+            after = time.monotonic_ns()
+            publish(directory, "spawn-begin", timestamp_ns=before)
+            publish(directory, "spawn-return", timestamp_ns=after, child_pid=proc.pid)
             if scenario == "ack_loss":
                 until(lambda: events(directory, "app"), 1.5,
                       "application did not execute before ACK fault")
+                outgoing.close()  # Close the interpreter's real pipe endpoint before CREATED.
                 publish(directory, "ack-pipe-closed", child_pid=proc.pid)
-                outgoing.close()  # EOF on an actual pipe, before run_gate can write CREATED.
             return proc
 
         # A closed RawIO reports ValueError, which the unchanged Gate handles.

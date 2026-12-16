@@ -1,10 +1,12 @@
 """Windows acceptance entry point; writes evidence even for a skipped/failed run."""
 import argparse
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import platform
+import struct
 import subprocess
 import sys
 import tempfile
@@ -34,15 +36,24 @@ def save(path, data):
 
 
 def main(argv=None):
+    case_names = ("deadline_safety", "ack_loss", "exit_125", "job_tree", "cleanup_marker")
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--output", type=Path, default=Path("acceptance-results"),
                    help="parent directory for a new run directory; existing runs are preserved")
+    p.add_argument("--case", action="append", choices=case_names,
+                   help="run a targeted check; omit for full acceptance")
     args = p.parse_args(argv)
     args.output.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="lmh-win-", dir=args.output.resolve()))
     summary = directory / "results.json"
-    report = dict(schema_version=1, started_utc=now(), revision=report_revision(),
+    report = dict(schema_version=2, started_utc=now(), revision=report_revision(),
                   platform=platform.platform(), python=sys.version, observer_pid=os.getpid(),
+                  windows_edition=platform.win32_edition() if os.name == "nt" else None,
+                  python_bits=struct.calcsize("P") * 8, executable=sys.executable,
+                  base_executable=sys._base_executable,
+                  scope="targeted" if args.case else "full",
+                  tool_sha256={p.name: sha256(p.read_bytes()).hexdigest()
+                               for p in sorted(Path(__file__).parent.glob("*.py"))},
                   runner="github-hosted" if os.environ.get("GITHUB_ACTIONS") == "true" else "local",
                   status="RUNNING", tests=[])
     save(summary, report)
@@ -66,6 +77,8 @@ def main(argv=None):
         ("job_tree", test_job_tree.test),
         ("cleanup_marker", test_cleanup_marker.test),
     ]
+    if args.case:
+        cases = [(name, execute) for name, execute in cases if name in args.case]
     interrupted = False
     for name, execute in cases:
         location = directory / name
@@ -77,7 +90,8 @@ def main(argv=None):
         try:
             execute(location, row["evidence"])
         except (Exception, KeyboardInterrupt) as error:
-            row.update(status="FAIL", error=str(error), traceback=traceback.format_exc())
+            row.update(status="FAIL", error=str(error), error_type=type(error).__name__,
+                       winerror=getattr(error, "winerror", None), traceback=traceback.format_exc())
             interrupted = isinstance(error, KeyboardInterrupt)
         else:
             row["status"] = "PASS"
