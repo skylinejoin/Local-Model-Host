@@ -19,13 +19,17 @@ def managed_job(job):
         close_job(job)
 
 
-def supervise(task,limits,sensors,backend,*,sleep=time.sleep,wait_seconds=60,run_seconds=300,env=None,clock=time.monotonic):
-    admission_deadline = clock() + wait_seconds
+def supervise(task,limits,sensors,backend,*,sleep=time.sleep,wait_seconds=60,run_seconds=300,env=None,clock=None,clock_ns=None):
+    if clock_ns is None:
+        clock_ns = time.monotonic_ns if clock is None else lambda: round(clock() * 1e9)
+    if clock is None:
+        clock = lambda: clock_ns() / 1e9
+    admission_deadline_ns = clock_ns() + round(wait_seconds * 1e9)
     gate = Gate(limits, task)
     last_blocker = None
 
     def check_admission_deadline():
-        remaining = admission_deadline - clock()
+        remaining = (admission_deadline_ns - clock_ns()) / 1e9
         if remaining <= 0:
             raise AdmissionDeadlineExceeded('admission timeout')
         return remaining
@@ -71,23 +75,60 @@ def supervise(task,limits,sensors,backend,*,sleep=time.sleep,wait_seconds=60,run
             check_admission_deadline()
             if why:
                 return {'status': 'not_started', 'reason': why}
-            job.start(task.command, env, before_release=check_admission_deadline)
-            # The controller starts the runtime budget when GO handoff returns.
-            # This includes any subsequent delay before the gate reads GO.
-            deadline=clock()+run_seconds
+            def authorize():
+                check_admission_deadline()
+                return admission_deadline_ns
+
+            early = job.start(task.command, env, before_release=authorize)
+            deadline = clock() + run_seconds
+            startup = getattr(type(job), 'startup_result', None)
+            launch = early
+            if startup and launch is None:
+                while True:
+                    launch = startup(job)
+                    if launch is not None:
+                        break
+                    remaining = deadline - clock()
+                    if remaining <= 0:
+                        launch = {'status': 'START_UNKNOWN', 'reason': 'runtime limit during startup'}
+                        break
+                    sleep(min(.01, remaining))
+            evidence = {}
+            if isinstance(launch, dict):
+                launch_status = launch['status']
+                evidence = {'launch_status': launch_status}
+                if launch_status != 'CREATED':
+                    status = ('interrupted_unknown' if launch_status == 'START_UNKNOWN'
+                              else 'not_started')
+                    return {**launch, **evidence, 'status': status}
             while True:
                 code=job.poll()
-                if code is not None: return {'status':'completed' if code==0 else 'failed','exit_code':code}
-                if clock()>=deadline: return {'status':'interrupted_unknown','reason':'runtime limit'}
+                if code is not None: return {'status':'completed' if code==0 else 'failed','exit_code':code, **evidence}
+                if clock()>=deadline: return {'status':'interrupted_unknown','reason':'runtime limit', **evidence}
                 try: why=pressure(sensors.sample(),limits,task,starting=False)
                 except Exception: why='telemetry lost'
-                if why: return {'status':'interrupted_unknown','reason':why}
+                if why: return {'status':'interrupted_unknown','reason':why, **evidence}
                 sleep(limits.poll_seconds)
     except AdmissionDeadlineExceeded:
         result = {'status': 'not_started', 'reason': 'admission timeout'}
         if last_blocker is not None:
             result['last_blocker'] = last_blocker
         return result
+
+def acquire_cleanup_marker(directory):
+    """One outstanding live attempt per user, including across CLI restarts."""
+    directory.mkdir(parents=True, exist_ok=True)
+    marker = directory / 'live-cleanup.pending'
+    try:
+        fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        raise RuntimeError(
+            f'Previous Job cleanup is unconfirmed: {marker}. '
+            'Verify the owned process tree exited before removing the marker.'
+        ) from None
+    os.close(fd)
+    return marker
+
 
 def main():
     p=argparse.ArgumentParser(description=__doc__); p.add_argument('config',type=Path); p.add_argument('--execute-experimental',action='store_true'); a=p.parse_args()
@@ -110,12 +151,18 @@ def main():
     if not lock: p.error(f'Cannot establish controller lock: {err}')
     try:
         if err==183: p.error('Another controller is active in this Windows session.')
-        try: result=supervise(task,limits,Sensors(uuid),WindowsJob,env=env)
+        try:
+            sensors = Sensors(uuid)
+            data_home = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local')
+            marker = acquire_cleanup_marker(data_home / 'LocalModelHost')
+            result = supervise(task,limits,sensors,WindowsJob,env=env)
+            marker.unlink()  # managed_job has verified release before returning
         except CleanupError as exc:
             if exc.task_error is not None:
                 print(f'Task error: {exc.task_error}', file=sys.stderr)
             print(f'Fail closed: {exc}', file=sys.stderr)
             if exc.retry_cleanup():
+                marker.unlink()
                 print('Job cleanup retry completed.', file=sys.stderr)
             else:
                 print(f'Job cleanup retry failed: {exc.retry_error}', file=sys.stderr)

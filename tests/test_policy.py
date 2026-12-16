@@ -73,6 +73,17 @@ class Tests(unittest.TestCase):
         gate=Path(__file__).resolve().parents[1]/'gate_worker.py'
         p=subprocess.run([sys.executable,'-I','-S',str(gate),sys.executable,'-c','print("RUN")'],input=b'',capture_output=True,timeout=5); self.assertEqual(p.returncode,125); self.assertNotIn(b'RUN',p.stdout)
     def test_gate_runs_with_token(self):
-        gate=Path(__file__).resolve().parents[1]/'gate_worker.py'
-        p=subprocess.run([sys.executable,'-I','-S',str(gate),sys.executable,'-c','print("RUN")'],input=b'GO\n',capture_output=True,timeout=5); self.assertEqual(p.returncode,0); self.assertIn(b'RUN',p.stdout)
+        from io import BytesIO
+        from unittest.mock import Mock
+        from gate_worker import run_gate, write_frame, read_frame
+        inp = BytesIO()
+        write_frame(inp, dict(v=1, epoch='epoch', attempt='attempt', deadline_ns=2))
+        inp.seek(0)
+        out = BytesIO()
+        child = Mock(pid=2)
+        child.wait.return_value = 0
+        spawn = Mock(return_value=child)
+        self.assertEqual(run_gate(inp,out,'epoch','attempt',['app'],clock_ns=lambda: 1,spawn=spawn),0)
+        self.assertEqual(read_frame(BytesIO(out.getvalue()))['status'],'CREATED')
+        spawn.assert_called_once()
 if __name__=='__main__': unittest.main()

@@ -128,12 +128,15 @@ class SupervisorTests(unittest.TestCase):
         backend.assert_not_called()
 
     def test_gate_propagates_child_failure(self):
-        gate = Path(__file__).resolve().parents[1] / "gate_worker.py"
-        completed = subprocess.run(
-            [sys.executable, "-I", "-S", str(gate), sys.executable, "-c", "raise SystemExit(7)"],
-            input=b"GO\n", capture_output=True, timeout=5,
-        )
-        self.assertEqual(completed.returncode, 7)
+        from io import BytesIO
+        from gate_worker import run_gate, write_frame
+        inp, out = BytesIO(), BytesIO()
+        write_frame(inp, dict(v=1, epoch='e', attempt='a', deadline_ns=10))
+        inp.seek(0)
+        child = Mock(pid=22)
+        child.wait.return_value = 7
+        code = run_gate(inp, out, 'e', 'a', ['app'], clock_ns=lambda: 1, spawn=Mock(return_value=child))
+        self.assertEqual(code, 7)
 
 
 class AdmissionDeadlineTests(unittest.TestCase):
@@ -222,43 +225,44 @@ class AdmissionDeadlineTests(unittest.TestCase):
         job.proc = None
         job.k = Mock()
         job.k.OpenProcess.return_value = 12
-        self.backend.return_value = Mock(wraps=job)
+        from io import BytesIO
+        job.epoch = 'test'
+        job.assigned = job.start_used = False
+        job.startup = None
+        self.backend.return_value = job
         proc = Mock(pid=99)
         proc.stdin.closed = False
         proc.poll.return_value = 0
 
-        def spawn(*args, **kwargs):
+        def spawn(*args):
             self.clock.sleep(spawn_delay)
-            return proc
+            job.proc = proc
+            return BytesIO()
 
         def assign(*args):
             self.clock.sleep(assignment_delay)
             return True
 
-        def write(token):
-            job.k.AssignProcessToJobObject.assert_called_once_with(11, 12)
-            job.k.CloseHandle.assert_called_once_with(12)
-            self.assertLess(self.clock(), 5)
-            return len(token)
-
         job.k.AssignProcessToJobObject.side_effect = assign
-        proc.stdin.write.side_effect = write
         proc.stdin.close.side_effect = lambda: setattr(proc.stdin, "closed", True)
-        with patch("windows_job.subprocess.Popen", side_effect=spawn) as popen, patch(
-            "windows_job.subprocess.BELOW_NORMAL_PRIORITY_CLASS", 0x4000, create=True,
-        ):
+        with patch.object(job, '_launch_gate', side_effect=spawn), patch(
+            "windows_job.Startup", return_value=None,
+        ) as tx:
+            tx.return_value = Mock()
+            tx.return_value.sent.return_value = 'SENT'
+            tx.return_value.result.return_value = {'status':'CREATED'}
+            tx.return_value.threads = [Mock(), Mock()]
+            for thread in tx.return_value.threads:
+                thread.is_alive.return_value = False
             result = self.run_supervisor()
-        self.assertEqual(popen.call_args.kwargs["bufsize"], 0)
         job.k.AssignProcessToJobObject.assert_called_once_with(11, 12)
         if allow:
-            self.assertEqual(result, {"status": "completed", "exit_code": 0})
-            proc.stdin.write.assert_called_once_with(b"GO\n")
+            self.assertEqual(result, {"status": "completed", "exit_code": 0, "launch_status":"CREATED"})
+            self.assertEqual(tx.call_args.args[2], 5_000_000_000)
         else:
             self.assert_timeout(result)
-            proc.stdin.write.assert_not_called()
+            tx.assert_not_called()
             proc.poll.assert_not_called()
-        self.backend.return_value.close.assert_called_once_with()
-        job.close()
         self.assertEqual([call.args for call in job.k.CloseHandle.call_args_list], [(12,), (11,)])
         proc.stdin.close.assert_called_once_with()
         proc.wait.assert_called_once_with(timeout=10)
