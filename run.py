@@ -4,21 +4,68 @@ from pathlib import Path
 from policy import Limits,Task,Snapshot,Gate,pressure
 from windows_job import WindowsJob
 
+class AdmissionDeadlineExceeded(TimeoutError):
+    """The application gate can no longer be released."""
+
+
 def supervise(task,limits,sensors,backend,*,sleep=time.sleep,wait_seconds=60,run_seconds=300,env=None,clock=time.monotonic):
-    gate=Gate(limits,task); end=clock()+wait_seconds
-    while clock()<end:
-        try: ready,why=gate.observe(sensors.sample())
-        except Exception: return {'status':'not_started','reason':'telemetry lost'}
-        if ready: break
-        sleep(limits.poll_seconds)
-    else: return {'status':'not_started','reason':why if 'why' in locals() else 'admission timeout'}
-    job=backend(limits)
+    admission_deadline = clock() + wait_seconds
+    gate = Gate(limits, task)
+    last_blocker = None
+    job = None
+
+    def check_admission_deadline():
+        if clock() >= admission_deadline:
+            raise AdmissionDeadlineExceeded('admission timeout')
+
+    def sample_before_deadline():
+        nonlocal last_blocker
+        try:
+            return sensors.sample()
+        except Exception:
+            last_blocker = 'telemetry lost'
+            raise
+        finally:
+            check_admission_deadline()
+
     try:
+        check_admission_deadline()
+        while True:
+            try:
+                ready, why = gate.observe(sample_before_deadline())
+            except AdmissionDeadlineExceeded:
+                raise
+            except Exception:
+                return {'status': 'not_started', 'reason': 'telemetry lost'}
+            if why is not None:
+                last_blocker = why
+            check_admission_deadline()
+            if ready:
+                break
+            sleep(limits.poll_seconds)
+            check_admission_deadline()
+
+        job = backend(limits)
+        check_admission_deadline()
         # Fresh sample after establishing enforcement, before releasing gate.
-        try: why=pressure(sensors.sample(),limits,task,starting=True)
-        except Exception: return {'status':'not_started','reason':'telemetry lost'}
-        if why: return {'status':'not_started','reason':why}
-        job.start(task.command,env)
+        try:
+            why = pressure(sample_before_deadline(), limits, task, starting=True)
+        except AdmissionDeadlineExceeded:
+            raise
+        except Exception:
+            return {'status': 'not_started', 'reason': 'telemetry lost'}
+        if why is not None:
+            last_blocker = why
+        check_admission_deadline()
+        if why:
+            return {'status': 'not_started', 'reason': why}
+        job.start(task.command, env, before_release=check_admission_deadline)
+    except AdmissionDeadlineExceeded:
+        result = {'status': 'not_started', 'reason': 'admission timeout'}
+        if last_blocker is not None:
+            result['last_blocker'] = last_blocker
+        return result
+    else:
         deadline=clock()+run_seconds
         while True:
             code=job.poll()
@@ -28,7 +75,9 @@ def supervise(task,limits,sensors,backend,*,sleep=time.sleep,wait_seconds=60,run
             except Exception: why='telemetry lost'
             if why: return {'status':'interrupted_unknown','reason':why}
             sleep(limits.poll_seconds)
-    finally: job.close()
+    finally:
+        if job is not None:
+            job.close()
 
 def main():
     p=argparse.ArgumentParser(description=__doc__); p.add_argument('config',type=Path); p.add_argument('--execute-experimental',action='store_true'); a=p.parse_args()

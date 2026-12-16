@@ -18,9 +18,10 @@ class Sensor:
         return self.last
 class Job:
     def __init__(self,code=None,fail=False): self.code=code; self.fail=fail; self.starts=0; self.closes=0
-    def start(self,*a):
-        self.starts+=1
+    def start(self, command, env, *, before_release):
         if self.fail: raise RuntimeError('assignment failed')
+        before_release()
+        self.starts+=1
     def poll(self): return self.code
     def close(self): self.closes+=1
 
@@ -51,7 +52,12 @@ class Tests(unittest.TestCase):
     def test_sensor_loss_before_start(self):
         j=Job(); r=self.run_sim(Sensor(GOOD,GOOD,RuntimeError()),j); self.assertEqual(r['status'],'not_started'); self.assertEqual((j.starts,j.closes),(0,1))
     def test_admission_timeout(self):
-        j=Job(); r=self.run_sim(Sensor(Snapshot(99,10000,10000,20,10000)),j); self.assertEqual(r['status'],'not_started'); self.assertEqual(j.starts,0)
+        job = Job()
+        result = self.run_sim(Sensor(Snapshot(99, 10000, 10000, 20, 10000)), job)
+        self.assertEqual(result['status'], 'not_started')
+        self.assertEqual(job.starts, 0)
+        self.assertEqual(result['reason'], 'admission timeout')
+        self.assertEqual(result['last_blocker'], 'CPU pressure')
     def test_resample_before_start(self):
         j=Job(); r=self.run_sim(Sensor(GOOD,GOOD,Snapshot(99,10000,10000,20,10000)),j); self.assertEqual(r['status'],'not_started'); self.assertEqual((j.starts,j.closes),(0,1))
     def test_failed_enforcement(self):

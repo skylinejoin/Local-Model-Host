@@ -154,7 +154,8 @@ class Trace:
         self.creates += 1
         return self
 
-    def start(self, command, env):
+    def start(self, command, env, *, before_release):
+        before_release()
         self.starts += 1
         self.started = self.clock.ms
 
@@ -316,7 +317,8 @@ def main():
         args.output.write_text(serialized, encoding="utf-8")
     else:
         print(serialized, end="")
-    if payload["summary"]["counts"].get("lifecycle_violations"):
+    counts = payload["summary"]["counts"]
+    if counts.get("lifecycle_violations") or counts.get("late_admission"):
         raise SystemExit(1)
 
 

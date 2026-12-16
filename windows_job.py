@@ -37,22 +37,38 @@ class WindowsJob:
             self.close(); raise
     def _set(self,kind,v):
         if not self.k.SetInformationJobObject(self.handle,kind,C.byref(v),C.sizeof(v)): raise C.WinError(C.get_last_error())
-    def start(self,command,env):
+    def start(self, command, env, *, before_release):
         # Gate only reads stdin; actual model cannot start until assignment succeeds.
-        self.proc=subprocess.Popen([sys.executable,'-I','-S',str(Path(__file__).with_name('gate_worker.py')),*command],stdin=subprocess.PIPE,env=env,creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS)
+        self.proc = subprocess.Popen(
+            [sys.executable, '-I', '-S', str(Path(__file__).with_name('gate_worker.py')), *command],
+            stdin=subprocess.PIPE, bufsize=0, env=env,
+            creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS,
+        )
         try:
             ph=self.k.OpenProcess(0x0100|0x0001,False,self.proc.pid) # SET_QUOTA | TERMINATE
             if not ph: raise C.WinError(C.get_last_error())
             try:
                 if not self.k.AssignProcessToJobObject(self.handle,ph): raise C.WinError(C.get_last_error())
             finally: self.k.CloseHandle(ph)
-            self.proc.stdin.write(b'GO\n'); self.proc.stdin.close()
         except BaseException:
-            self.proc.kill(); self.proc.wait(); self.close(); raise
+            # Assignment may have failed, so kill-on-close may not cover this child.
+            self.proc.kill()
+            raise
+        before_release()
+        self.proc.stdin.write(b'GO\n')
+        self.proc.stdin.close()
     def poll(self): return self.proc.poll()
     def close(self):
-        if self.handle:
-            h=self.handle; self.handle=None
+        handle, self.handle = self.handle, None
+        proc, self.proc = self.proc, None
+        try:
             # Kill-on-close covers the whole assigned job, including descendants.
-            if not self.k.CloseHandle(h): raise C.WinError(C.get_last_error())
-        if self.proc is not None: self.proc.wait(timeout=10)
+            if handle and not self.k.CloseHandle(handle):
+                raise C.WinError(C.get_last_error())
+        finally:
+            if proc is not None:
+                try:
+                    if not proc.stdin.closed:
+                        proc.stdin.close()
+                finally:
+                    proc.wait(timeout=10)

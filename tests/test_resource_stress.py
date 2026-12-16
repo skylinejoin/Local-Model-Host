@@ -11,6 +11,7 @@ from policy import Limits, Snapshot, Task, pressure
 from run import supervise
 from telemetry import Sensors
 from test_policy import Clock, GOOD, Job, Sensor
+from windows_job import WindowsJob
 
 
 class ResourcePolicyTests(unittest.TestCase):
@@ -131,6 +132,132 @@ class SupervisorTests(unittest.TestCase):
             input=b"GO\n", capture_output=True, timeout=5,
         )
         self.assertEqual(completed.returncode, 7)
+
+
+class AdmissionDeadlineTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = Clock()
+        self.sensor = Mock()
+        self.job = Mock(wraps=Job(0))
+        self.backend = Mock(return_value=self.job)
+        self.task = Task("gpu", ["unused"], 2048)
+        self.limits = Limits(stable_samples=2)
+
+    def run_supervisor(self):
+        return supervise(
+            self.task, self.limits, self.sensor, self.backend,
+            sleep=self.clock.sleep, clock=self.clock, wait_seconds=5,
+        )
+
+    def timed_sample(self, delay, sample=GOOD):
+        def deliver():
+            self.clock.sleep(delay)
+            if isinstance(sample, Exception):
+                raise sample
+            return sample
+        return deliver
+
+    def assert_timeout(self, result, **details):
+        self.assertEqual(result, {"status": "not_started", "reason": "admission timeout", **details})
+
+    def test_ready_sample_delivered_after_deadline(self):
+        samples = iter((self.timed_sample(0), self.timed_sample(5)))
+        self.sensor.sample.side_effect = lambda: next(samples)()
+        self.assert_timeout(self.run_supervisor())
+        self.assertEqual(self.sensor.sample.call_count, 2)
+        self.backend.assert_not_called()
+        self.job.start.assert_not_called()
+
+    def test_sample_failure_at_deadline(self):
+        self.sensor.sample.side_effect = self.timed_sample(5, TimeoutError("sample lost"))
+        self.assert_timeout(self.run_supervisor(), last_blocker="telemetry lost")
+        self.backend.assert_not_called()
+
+    def test_sleep_ends_at_deadline_after_healthy_sample(self):
+        self.sensor.sample.side_effect = self.timed_sample(4)
+        self.assert_timeout(self.run_supervisor())
+        self.assertEqual(self.clock(), 5)
+        self.sensor.sample.assert_called_once_with()
+        self.backend.assert_not_called()
+
+    def test_job_creation_exhausts_deadline(self):
+        self.sensor.sample.return_value = GOOD
+
+        def create_job(_):
+            self.clock.sleep(4)
+            return self.job
+
+        self.backend.side_effect = create_job
+        self.assert_timeout(self.run_supervisor())
+        self.assertEqual(self.sensor.sample.call_count, 2)
+        self.job.start.assert_not_called()
+        self.job.close.assert_called_once_with()
+
+    def test_preflight_sample_exhausts_deadline(self):
+        samples = iter((self.timed_sample(0), self.timed_sample(0), self.timed_sample(4)))
+        self.sensor.sample.side_effect = lambda: next(samples)()
+        self.assert_timeout(self.run_supervisor())
+        self.assertEqual(self.sensor.sample.call_count, 3)
+        self.job.start.assert_not_called()
+        self.job.close.assert_called_once_with()
+
+    def run_mock_windows_job(self, spawn_delay, assignment_delay, *, allow):
+        self.sensor.sample.return_value = GOOD
+        job = WindowsJob.__new__(WindowsJob)
+        job.handle = 11
+        job.proc = None
+        job.k = Mock()
+        job.k.OpenProcess.return_value = 12
+        self.backend.return_value = Mock(wraps=job)
+        proc = Mock(pid=99)
+        proc.stdin.closed = False
+        proc.poll.return_value = 0
+
+        def spawn(*args, **kwargs):
+            self.clock.sleep(spawn_delay)
+            return proc
+
+        def assign(*args):
+            self.clock.sleep(assignment_delay)
+            return True
+
+        def write(token):
+            job.k.AssignProcessToJobObject.assert_called_once_with(11, 12)
+            job.k.CloseHandle.assert_called_once_with(12)
+            self.assertLess(self.clock(), 5)
+            return len(token)
+
+        job.k.AssignProcessToJobObject.side_effect = assign
+        proc.stdin.write.side_effect = write
+        proc.stdin.close.side_effect = lambda: setattr(proc.stdin, "closed", True)
+        with patch("windows_job.subprocess.Popen", side_effect=spawn) as popen, patch(
+            "windows_job.subprocess.BELOW_NORMAL_PRIORITY_CLASS", 0x4000, create=True,
+        ):
+            result = self.run_supervisor()
+        self.assertEqual(popen.call_args.kwargs["bufsize"], 0)
+        job.k.AssignProcessToJobObject.assert_called_once_with(11, 12)
+        if allow:
+            self.assertEqual(result, {"status": "completed", "exit_code": 0})
+            proc.stdin.write.assert_called_once_with(b"GO\n")
+        else:
+            self.assert_timeout(result)
+            proc.stdin.write.assert_not_called()
+            proc.poll.assert_not_called()
+        self.backend.return_value.close.assert_called_once_with()
+        job.close()
+        self.assertEqual([call.args for call in job.k.CloseHandle.call_args_list], [(12,), (11,)])
+        proc.stdin.close.assert_called_once_with()
+        proc.wait.assert_called_once_with(timeout=10)
+        proc.kill.assert_not_called()
+
+    def test_windows_gate_spawn_exhausts_deadline(self):
+        self.run_mock_windows_job(4.25, 0, allow=False)
+
+    def test_windows_job_assignment_reaches_deadline_exactly(self):
+        self.run_mock_windows_job(1, 3, allow=False)
+
+    def test_windows_gate_releases_just_before_deadline(self):
+        self.run_mock_windows_job(1, 2.999, allow=True)
 
 
 class TelemetryAdapterTests(unittest.TestCase):
