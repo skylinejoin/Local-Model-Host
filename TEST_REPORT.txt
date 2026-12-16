@@ -1,0 +1,39 @@
+Linux / Python 3.13.5
+test_admission_timeout (test_policy.Tests.test_admission_timeout) ... ok
+test_commit (test_policy.Tests.test_commit) ... ok
+test_complete (test_policy.Tests.test_complete) ... ok
+test_cpu (test_policy.Tests.test_cpu) ... ok
+test_failed_enforcement (test_policy.Tests.test_failed_enforcement) ... ok
+test_gate_refuses_without_token (test_policy.Tests.test_gate_refuses_without_token) ... ok
+test_gate_runs_with_token (test_policy.Tests.test_gate_runs_with_token) ... ok
+test_gpu (test_policy.Tests.test_gpu) ... ok
+test_hysteresis (test_policy.Tests.test_hysteresis) ... ok
+test_invalid_config (test_policy.Tests.test_invalid_config) ... ok
+test_missing_gpu (test_policy.Tests.test_missing_gpu) ... ok
+test_nan (test_policy.Tests.test_nan) ... ok
+test_pressure_interrupt_no_replay (test_policy.Tests.test_pressure_interrupt_no_replay) ... ok
+test_ram (test_policy.Tests.test_ram) ... ok
+test_resample_before_start (test_policy.Tests.test_resample_before_start) ... ok
+test_runtime_limit (test_policy.Tests.test_runtime_limit) ... ok
+test_sensor_loss (test_policy.Tests.test_sensor_loss) ... ok
+test_sensor_loss_before_admission (test_policy.Tests.test_sensor_loss_before_admission) ... ok
+test_sensor_loss_before_start (test_policy.Tests.test_sensor_loss_before_start) ... ok
+test_stable_admission (test_policy.Tests.test_stable_admission) ... ok
+test_streak_reset (test_policy.Tests.test_streak_reset) ... ok
+test_vram (test_policy.Tests.test_vram) ... ok
+
+----------------------------------------------------------------------
+Ran 22 tests in 2.312s
+
+OK
+
+Simulation output:
+Sample 1: CPU pressure
+Sample 2: waiting for stable headroom
+Sample 3: waiting for stable headroom
+Sample 4: ADMIT
+Runtime: STOP managed task: VRAM reserve
+Simulation only. No model or game was started.
+
+Configuration preview: passed; command_executed=false.
+Windows Job Object, physical GPU, and game FPS: NOT TESTED.
