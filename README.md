@@ -1,79 +1,77 @@
-# Local Model Host — v0.1.0-alpha
+# Local Model Host V0.2
 
-面向个人 Windows + NVIDIA 电脑的游戏优先 AI 资源准入原型。根据功能需求新编写，不复制旧 Breeze Host / GPU Arbiter 的实现；不包含旧源码、模型、权重、游戏或私人配置。不是完整多模型调度器。本包为实验性预发布版本，采用 MIT 许可证。
+面向 Windows + NVIDIA 电脑的单任务资源准入工具。它先检查资源，再尝试启动一条你明确指定、可信且可丢弃的命令；压力过高、遥测失效或运行超时，会尝试回收它创建的进程树。它不接管游戏进程，不是模型服务器，也不是安全沙箱。
 
-## 状态与边界
+**状态：待验收候选，尚未正式发布。** 此仓库的历史 Windows 记录不等于当前提交通过实机验收。第一次请用配置预演，不要带真实工作负载。
 
-- 本版一次只运行一个有限时长的命令，不保持模型常驻，也没有 TTS、ComfyUI、LLM 适配器、自动游戏识别或帧时间反馈。
-- Windows Job Object 拟限制整个受管进程组的 CPU 使用率与提交内存，设置较低优先级和关闭句柄时终止进程组。先启动仅等待令牌的可信 Python gate，确认 Job 分配成功再放行实际命令。该 Windows 路径尚未实测；失败不降级为不限额运行。仅运行自己信任的命令，不是安全沙箱。
-- NVIDIA GPU 负载与可用显存由 nvidia-smi 采样；设定 UUID 明确目标设备。GPU 负载与显存均为整卡指标，并非单个 AI 的硬限额。其他 GPU / DirectML 等后端可能不遵守 CUDA_VISIBLE_DEVICES。未知采样拒绝启动或回收任务。采样间隔、驱动报告延迟、游戏突发负载可能导致卡顿或 OOM，无法保证游戏无损运行。GPU 预算是人工填入的峰值估计，而非实际限制。
-- RAM 余量和调用进程可用提交内存均检查；Job 提交内存不是物理 RAM 硬上限，不能控制驱动、外部服务或系统分配。仅控制本程序创建的进程组，不操作游戏或其他现有进程。
-- 暂不支持 Linux 真机限额、AMD/Intel GPU、跨会话全局调度或多个控制器同时运行。Windows 同一会话用命名 mutex 防止并行控制器；其他会话和不受管理的软件不受控制。
-- 压力超过停止阈值时直接关闭受管 Job，任务结果不确定，不自动重试。可能丢失 AI 任务未保存结果；没有优雅卸载、检查点或资源释放后的再次准入。
+## 功能与限制
 
-## 可立即运行的无风险检查
+| 能力 | 当前行为 |
+| --- | --- |
+| CPU 与提交内存 | Windows Job Object 限制受管进程树的 CPU 速率和提交内存。提交内存不是 RSS，也不是整机物理 RAM 硬限额。 |
+| NVIDIA GPU 与显存 | 按 GPU UUID 观察整卡利用率和可用显存。仅可信、去重且未过期的样本才参与准入；它不限制某个进程的 GPU 算力、显存或内存带宽。 |
+| 准入与回收 | 启动前需要连续健康样本及最后复检；Gate 开始运行前核对 Job 归属。超时或状态不明时不会盲目重发授权。 |
+| 平台范围 | Linux 可预演、跑单测和模拟，不提供原生 Job 限制；没有 AMD/Intel GPU 实时支持。 |
+| 不包含 | 驻留模型、多任务队列、ComfyUI/TTS/LLM 专用适配器、自动识别游戏、帧时间闭环、无损抢占和任务续跑。 |
 
-Python 3.10+。Linux/Windows 均可运行模拟测试与配置预览，不需要 GPU 或 psutil：
+## 快速开始：不会执行任务
 
-```sh
-python -m unittest discover -s tests -v
+需要 **Python 3.11 或更新**；如使用 Windows，请用一个明确的 CPython 解释器，并在仓库根目录执行。无需 GPU、管理员权限或第三方依赖即可预演。
+
+```powershell
+python --version
 python run.py config.example.json
 python simulate.py
+python -m unittest discover -s tests -v
 ```
 
-配置预览不执行命令。`TEST_REPORT.txt` 是本轮 Linux Python 3.13.5 的测试输出，22 项中包括 20 项策略/模拟控制器测试及 2 项真实轻量 gate 子进程测试。不是 Windows Job 或 GPU 测试。
+看见 `"mode": "dry-run"` 和 `"command_executed": false` 表示配置可读、任务没有启动；这不检查设备或驱动能否支持实际准入。单元测试可能运行仓库内的短生命周期测试夹具，不运行配置中的任务。若 `python` 指向 Microsoft Store 占位程序，请改用已经安装的 CPython 的完整路径。
 
-## 以后 Windows 台架验证（暂勿在游戏中测试）
+## Windows 台架准备与实测
 
-先安装依赖 `python -m pip install -r requirements.txt`，用 `nvidia-smi -L` 找到 GPU UUID，将示例配置复制为 `config.local.json` 并填入真实 UUID。确保在项目根目录运行，且不存在其他调度器。默认命令是 5 秒纯 CPU 合成负载。只有手动加 `--execute-experimental` 才尝试执行；在 Linux 拒绝运行。首次请在没有运行游戏和重要应用时验证，之后检查实际 CPU cap、提交内存失败行为、后代进程清理，再逐步引入真实模型。不要把命令替换为游戏进程或重要工作负载。
+仅在你有权控制的 Windows 台架上做这一步。先保存工作、关闭游戏和重要作业，使用隔离的工作区，并在证据目录中保留运行结果：
 
-```sh
-python run.py config.local.json --execute-experimental
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe run.py config.example.json
+git rev-parse HEAD
+.\.venv\Scripts\python.exe tools/windows_acceptance/acceptance.py --output .\acceptance-results
 ```
 
-默认值是保守示例，不是实测最佳参数：CPU cap 15%（整机逻辑 CPU 容量比例）、Job commit cap 2048 MiB、系统 RAM/commit 余量各 4096 MiB、GPU 余量 3072 MiB、GPU 启动/停止阈值 45%/85%、CPU 启动/停止阈值 60%/85%。启动前需要连续 3 次满足条件并再次采样；最多等待 60 秒，运行最长 300 秒。启动预检将 Job 提交内存 cap 加入 RAM/commit 预留，GPU 预检将任务峰值加入 VRAM 预留；运行中则检查剩余预留。高负载可能导致始终拒绝或停止 AI（包括 AI 自身造成的高负载），这是保守策略而非对性能的保证。采样约每秒一次，查询 GPU 最多另耗 1 秒。
+`requirements.txt` 包含 `psutil` 和 Windows 上的 NVIDIA Python 绑定。驱动提供 NVML，Python 绑定不会安装驱动。上述验收入口使用无害夹具，不测试真实游戏、AI 推理或 NVIDIA 负载；它覆盖 Deadline、ACK、退出码、进程树、清理标记，不代替 CPU/memory cap 与 NVML 短时压力证据。记录宿主、Python、驱动、配置、完整提交 SHA 和输出原件；查看[验收说明](tools/windows_acceptance/README.md)、[原生 Job 归属说明](tools/windows_acceptance/R1.md)和[准入协议](docs/phase2-protocol.md)。
 
-## 下一阶段
+### 实际管理一次任务
 
-1. Windows 台架测试 Job 限额、异常及后代清理，验证 nvidia-smi 实际指标；用可丢弃的合成负载。
-2. 接入帧时间反馈（例如 PresentMon），用固定游戏场景记录 baseline / AI 并行下的平均 FPS、1% low、P99 帧时间、峰值 RAM/VRAM 和 AI 吞吐；从 CPU-only / 小 TTS 开始。无法满足目标时拒绝并行。
-3. 模型适配器：协作式小批次、主动卸载、释放确认、必要时回收进程；添加多模型队列与预算，避免盲目重放请求。接入前单独核查依赖和模型许可。
+1. 把示例复制为本机配置，保持原件不变。不提交本机的命令、路径和设备信息。
+2. 用 NVIDIA 驱动带的 `nvidia-smi -L` 查设备 UUID，填写 `gpu_uuid`。这只确认设备身份，不证明样本新鲜。
+3. 将 `task.command` 写成参数数组：第一个元素建议为可信解释器或程序的绝对路径，后面逐个写参数；不要拼成一条 Shell 字符串。只用短时、可丢弃的命令。
+4. 只有在同一设备、驱动及 API 的样本时间戳、时钟关联和身份都拿到原生证据后，才给本机配置启用相应时钟 profile（当前实验值 `verified-unix-us`）。普通 `nvidia-smi` 数值只是诊断，换 UUID 不会让未知样本变成可信。**即使任务纯 CPU，当前 live 也要求可信 GPU 遥测。**
+5. 先再做一次无选项预演。实际执行入口是 `python run.py config.local.json --execute-experimental`。没有可信源就保留预演模式，不放宽阈值或强行启用时钟 profile。
 
-参考 API：Microsoft Job Objects / CPU rate / extended limits；NVIDIA nvidia-smi。本项目仅作为实验性源码发布，不建议作为生产工具使用。
+### 配置字段与默认值
 
-## Release roadmap / 迭代路线
+| 字段 | 示例 | 用途 |
+| --- | ---: | --- |
+| `limits.cpu_cap_pct` | 15 | 受管 Job 的 CPU 速率上限，占整机逻辑 CPU 容量百分比。 |
+| `limits.memory_cap_mib` | 2048 | 受管 Job 所有成员共享的提交内存上限，单位 MiB。 |
+| `limits.ram_reserve_mib` / `commit_reserve_mib` | 各 4096 | 保留给宿主的物理 RAM / 调用方可用提交量。准入预检另计 Job 提交预算。 |
+| `limits.vram_reserve_mib` / `task.vram_peak_mib` | 3072 / 0 | NVIDIA 设备保留显存 / 任务人工估计峰值；只用于准入，不是显存限制。 |
+| `limits.cpu_start_pct` / `cpu_stop_pct` | 60 / 85 | CPU 进入 / 停止阈值。 |
+| `limits.gpu_start_pct` / `gpu_stop_pct` | 45 / 85 | NVIDIA 整卡进入 / 停止阈值。 |
+| `limits.stable_samples` / `poll_seconds` | 3 / 1 s | 连续新样本数 / 轮询间隔；重复样本不增加计数，轮询不等于源刷新。 |
 
-- v0.1.0-alpha: single-job admission, simulated resource pressure, experimental Windows enforcement.
-- v0.2 (planned): Windows bench verification and multi-model lifecycle.
-- v0.3 (planned): frame-time telemetry and cooperative workload reduction.
-- Later: real game benchmarks and adaptive admission. No guaranteed FPS or GPU isolation.
+默认准入等待 60 秒、运行最多 300 秒。它们是预算，不是硬实时承诺。默认值是保守示例，不是经过游戏实测的最优设置；短 GPU 峰值可能落在采样间隙。
 
-## License
+## 常见结果和排查
 
-[MIT](LICENSE). Project concept and requirements by skylinejoin. See [LICENSE-NOTES.md](LICENSE-NOTES.md) for provenance and third-party boundaries.
+- **`not_started`**：先看 `reason` / `last_blocker`。可能是资源余量不足、样本未预热或老化、准入预算耗尽；确认原因后再跑，不要靠降低阈值绕过。
+- **`START_UNKNOWN`**：没有足够证据确认应用是否已创建。它不等同于“没启动”，不要手动重复启动可能带来副作用的命令。先核对回收和证据。
+- **清理未确认**：`%LOCALAPPDATA%\LocalModelHost` 下可能保留 `live-cleanup.pending` 或 `telemetry-cleanup.pending`，防止再次放行。不要直接删除标记；先核对拥有的进程树、回收记录和 telemetry Worker。原生 I/O 未确认终止时，控制器可能继续存活以保护未回收资源。停止测试并保留报告，不应绕过。
+- **任务被回收**：输出可能不完整，程序副作用不可回滚。不要让工具管理游戏本身、工作中正在写入的程序，或唯一一份数据。
 
-## 技术原理 / How it works
+## 实现与路线
 
-```mermaid
-flowchart TD
- A[采集 CPU RAM GPU VRAM] --> B{资源余量充足且连续稳定?}
- B -->|否| A
- B -->|是| C[建立受管 Job 并再次采样]
- C --> D{允许启动?}
- D -->|否| E[拒绝执行]
- D -->|是| F[放行受管任务]
- F --> G{超时或资源压力?}
- G -->|否| H[继续监测直至结束]
- H --> G
- G -->|是| I[回收受管进程组]
-```
+`run.py` 管一次执行和截止时间；`policy.py` 管余量、门槛和样本时效；`windows_job.py` 与 Gate 负责 Windows 进程归属与回收；隔离的遥测 Worker 让资源查询不堵住主控制路径。V0.3 的帧时间反馈、GPU 在途控制、合作式让位和真实游戏共存试验不属于此版本。
 
-核心策略位于 `policy.py`：启动前以预留量加任务预算作为门槛；运行中以剩余预留量作为压力门槛。启动和停止的 CPU/GPU 阈值不同，以减少边界波动造成的反复切换。 `run.py` 负责一次性任务生命周期和失败关闭，`telemetry.py` 获取系统及整卡数据，`windows_job.py` 尝试通过 Windows Job Object 施加 CPU 和提交内存限制。以上是现有实现，不是经过游戏实测的闭环控制系统。未来帧时间反馈与模型协作式让位尚未实现。
-
-## 许可与免责声明 / License and disclaimer
-
-- [第三方许可 / Third-party notices](THIRD_PARTY_NOTICES.md)
-- [免责声明 / Disclaimer](DISCLAIMER.md)
-- [项目许可证 / License](LICENSE)
-
-本项目为实验性资源准入工具，Windows 限额、GPU 真实行为和游戏性能尚未实机验证。不能保证帧率、显存隔离或避免 OOM。运行前应保存工作，先使用可丢弃的合成负载，确认配置和受管命令；不要将游戏或重要进程作为待管理任务。资源不足时可能终止受管任务并丢失未保存结果。仅在有权管理的设备和软件上使用。
+[MIT 许可证](LICENSE) · [来源与边界](LICENSE-NOTES.md) · [第三方说明](THIRD_PARTY_NOTICES.md) · [免责声明](DISCLAIMER.md)。本项目独立实现，不包含 Breeze 源码、模型权重、游戏或私人配置。

@@ -1,8 +1,8 @@
 """One-shot jobs only. Never replay interrupted requests."""
-import argparse, json, os, sys, time, ctypes as C
+import argparse, json, math, os, sys, time, ctypes as C
 from contextlib import contextmanager
 from pathlib import Path
-from policy import GPU_FIELDS, Limits, Task, Gate, pressure
+from policy import GPU_FIELDS, HOST_FIELDS, Limits, Task, Gate, pressure
 from windows_job import CleanupError, WindowsJob, close_job
 
 class EvidenceExpired(RuntimeError):
@@ -26,16 +26,34 @@ def managed_job(job):
 def supervise(task,limits,sensors,backend,*,sleep=time.sleep,wait_seconds=60,run_seconds=300,env=None,clock=None,clock_ns=None):
     if clock_ns is None:
         clock_ns = time.monotonic_ns if clock is None else lambda: round(clock() * 1e9)
-    if clock is None:
-        clock = lambda: clock_ns() / 1e9
-    admission_deadline_ns = clock_ns() + round(wait_seconds * 1e9)
+    def budget_ns(seconds, name):
+        if type(seconds) is int and seconds >= 0:
+            return seconds * 1_000_000_000
+        if type(seconds) is not float or not math.isfinite(seconds) or seconds < 0:
+            raise ValueError(name + ' must be finite and nonnegative')
+        # Convert once, without rounding a large absolute monotonic timestamp.
+        numerator, denominator = seconds.as_integer_ratio()
+        whole, remainder = divmod(numerator * 1_000_000_000, denominator)
+        return whole + int(2 * remainder > denominator or
+                           (2 * remainder == denominator and whole % 2))
+
+    wait_ns = budget_ns(wait_seconds, 'wait_seconds')
+    run_ns = budget_ns(run_seconds, 'run_seconds')
+    if run_ns == 0:
+        return {'status': 'not_started', 'reason': 'runtime limit'}
+    admission_deadline_ns = clock_ns() + wait_ns
+    runtime_deadline_ns = None
+    poll_ns = budget_ns(float(limits.poll_seconds), 'poll_seconds')
     required = tuple(getattr(sensors, 'required', ())) if isinstance(
         getattr(sensors, 'required', ()), tuple) else ()
     gate = Gate(limits, task, required)
     last_blocker = None
+    isolated = callable(getattr(type(sensors), 'step', None))
+    if isolated:
+        from telemetry_isolation import PENDING, TelemetryFault
 
     def check_admission_deadline():
-        remaining = (admission_deadline_ns - clock_ns()) / 1e9
+        remaining = admission_deadline_ns - clock_ns()
         if remaining <= 0:
             raise AdmissionDeadlineExceeded('admission timeout')
         return remaining
@@ -43,7 +61,17 @@ def supervise(task,limits,sensors,backend,*,sleep=time.sleep,wait_seconds=60,run
     def sample_before_deadline():
         nonlocal last_blocker
         try:
-            return sensors.sample()
+            if not isolated:
+                return sensors.sample()
+            while True:
+                check_admission_deadline()
+                sample = sensors.step(admission_deadline_ns)
+                check_admission_deadline()
+                if sample is not PENDING:
+                    return sample
+                delay = sensors.delay_ns(admission_deadline_ns)
+                if delay:
+                    sleep(delay / 1e9)
         except Exception:
             last_blocker = 'telemetry lost'
             raise
@@ -58,13 +86,17 @@ def supervise(task,limits,sensors,backend,*,sleep=time.sleep,wait_seconds=60,run
             except AdmissionDeadlineExceeded:
                 raise
             except Exception:
+                if isolated and sensors.recover():
+                    gate = Gate(limits, task, required)
+                    last_blocker = 'telemetry lost'
+                    continue
                 return {'status': 'not_started', 'reason': 'telemetry lost'}
             if why is not None:
                 last_blocker = why
             remaining = check_admission_deadline()
             if ready:
                 break
-            sleep(min(limits.poll_seconds, remaining))
+            sleep(min(limits.poll_seconds, min(poll_ns, remaining) / 1e9))
             check_admission_deadline()
 
         with managed_job(backend(limits)) as job:
@@ -89,49 +121,128 @@ def supervise(task,limits,sensors,backend,*,sleep=time.sleep,wait_seconds=60,run
             if why:
                 return {'status': 'not_started', 'reason': why}
             def authorize():
+                nonlocal runtime_deadline_ns
+                if runtime_deadline_ns is not None:
+                    raise RuntimeError('Job authorization is one-shot')
                 check_admission_deadline()
                 now = clock_ns()
                 blocker = pressure(final_sample, limits, task, starting=True,
                                    now_ns=now, required=required)
                 if blocker:
                     raise EvidenceExpired(blocker)
+                expires = admission_deadline_ns
                 if final_sample.evidence is not None:
-                    expires = final_sample.evidence.limit(now, (*required, *(GPU_FIELDS if task.vram_peak_mib else ())))
+                    expires = final_sample.evidence.limit(
+                        now, (*HOST_FIELDS, *required, *(GPU_FIELDS if task.vram_peak_mib else ())))
                     if expires is None:
                         raise EvidenceExpired('telemetry expired before GO')
-                    return min(admission_deadline_ns, expires)
-                return admission_deadline_ns
+                # T0 is the final authorization point, not the start/ACK return.
+                now = clock_ns()
+                if now >= admission_deadline_ns:
+                    raise AdmissionDeadlineExceeded('admission timeout')
+                if now >= expires:
+                    raise EvidenceExpired('telemetry expired before GO')
+                if isolated:
+                    try:
+                        sensors.authorize()
+                    except TelemetryFault as error:
+                        raise EvidenceExpired(str(error)) from error
+                    now = clock_ns()
+                    if now >= admission_deadline_ns:
+                        raise AdmissionDeadlineExceeded('admission timeout')
+                    if now >= expires:
+                        raise EvidenceExpired('telemetry expired before GO')
+                runtime_deadline_ns = now + run_ns
+                return min(admission_deadline_ns, expires, runtime_deadline_ns)
 
-            early = job.start(task.command, env, before_release=authorize)
-            deadline = clock() + run_seconds
+            def launch_outcome(launch):
+                launch_status = launch['status']
+                status = ('interrupted_unknown' if launch_status == 'START_UNKNOWN'
+                          else 'not_started')
+                return {**launch, 'launch_status': launch_status, 'status': status}
+
+            def startup_timeout():
+                return launch_outcome({'status': 'START_UNKNOWN',
+                                       'reason': 'runtime limit during startup'})
+
+            def remaining_runtime():
+                return runtime_deadline_ns - clock_ns()
+
+            launch = job.start(task.command, env, before_release=authorize)
+            start_returned_ns = clock_ns()
             startup = getattr(type(job), 'startup_result', None)
-            launch = early
+            if isinstance(launch, dict) and launch['status'] != 'CREATED':
+                # A definitive rejection or an unconfirmed GO remains typed,
+                # even if handoff consumed the whole runtime budget.
+                return launch_outcome(launch)
+            if runtime_deadline_ns is None:
+                raise RuntimeError('backend reported startup without authorization')
+            if startup or isinstance(launch, dict):
+                if start_returned_ns >= runtime_deadline_ns:
+                    return startup_timeout()
             if startup and launch is None:
                 while True:
+                    if remaining_runtime() <= 0:
+                        return startup_timeout()
                     launch = startup(job)
+                    observed_ns = clock_ns()
+                    if observed_ns >= runtime_deadline_ns:
+                        return startup_timeout()
                     if launch is not None:
                         break
-                    remaining = deadline - clock()
+                    remaining = remaining_runtime()
                     if remaining <= 0:
-                        launch = {'status': 'START_UNKNOWN', 'reason': 'runtime limit during startup'}
-                        break
-                    sleep(min(.01, remaining))
+                        return startup_timeout()
+                    sleep(min(10_000_000, remaining) / 1e9)
             evidence = {}
             if isinstance(launch, dict):
-                launch_status = launch['status']
-                evidence = {'launch_status': launch_status}
-                if launch_status != 'CREATED':
-                    status = ('interrupted_unknown' if launch_status == 'START_UNKNOWN'
-                              else 'not_started')
-                    return {**launch, **evidence, 'status': status}
+                if launch['status'] != 'CREATED':
+                    return launch_outcome(launch)
+                evidence = {'launch_status': 'CREATED'}
+
+            def runtime_timeout():
+                return {'status': 'interrupted_unknown', 'reason': 'runtime limit', **evidence}
+
             while True:
-                code=job.poll()
-                if code is not None: return {'status':'completed' if code==0 else 'failed','exit_code':code, **evidence}
-                if clock()>=deadline: return {'status':'interrupted_unknown','reason':'runtime limit', **evidence}
-                try: why=pressure(sensors.sample(),limits,task,starting=False,now_ns=clock_ns(),required=required)
-                except Exception: why='telemetry lost'
-                if why: return {'status':'interrupted_unknown','reason':why, **evidence}
-                sleep(limits.poll_seconds)
+                if remaining_runtime() <= 0:
+                    return runtime_timeout()
+                code = job.poll()
+                if remaining_runtime() <= 0:
+                    return runtime_timeout()
+                if code is not None:
+                    return {'status': 'completed' if code == 0 else 'failed',
+                            'exit_code': code, **evidence}
+                try:
+                    if isolated:
+                        sample = sensors.step(runtime_deadline_ns)
+                        if sample is PENDING:
+                            remaining = remaining_runtime()
+                            if remaining <= 0:
+                                return runtime_timeout()
+                            delay = sensors.delay_ns(runtime_deadline_ns)
+                            if delay:
+                                sleep(delay / 1e9)
+                            continue
+                    else:
+                        sample = sensors.sample()
+                except Exception:
+                    if remaining_runtime() <= 0:
+                        return runtime_timeout()
+                    return {'status': 'interrupted_unknown', 'reason': 'telemetry lost', **evidence}
+                now = clock_ns()
+                if now >= runtime_deadline_ns:
+                    return runtime_timeout()
+                try:
+                    why = pressure(sample, limits, task, starting=False,
+                                   now_ns=now, required=required)
+                except Exception:
+                    why = 'telemetry lost'
+                remaining = remaining_runtime()
+                if remaining <= 0:
+                    return runtime_timeout()
+                if why:
+                    return {'status': 'interrupted_unknown', 'reason': why, **evidence}
+                sleep(min(limits.poll_seconds, min(poll_ns, remaining) / 1e9))
     except EvidenceExpired as error:
         return {'status': 'not_started', 'reason': str(error)}
     except AdmissionDeadlineExceeded:
@@ -140,10 +251,10 @@ def supervise(task,limits,sensors,backend,*,sleep=time.sleep,wait_seconds=60,run
             result['last_blocker'] = last_blocker
         return result
 
-def acquire_cleanup_marker(directory):
+def acquire_cleanup_marker(directory, *, name='live-cleanup.pending'):
     """One outstanding live attempt per user, including across CLI restarts."""
     directory.mkdir(parents=True, exist_ok=True)
-    marker = directory / 'live-cleanup.pending'
+    marker = directory / name
     try:
         fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
@@ -162,7 +273,7 @@ def main():
         print(json.dumps({'mode':'dry-run','task':task.name,'limits':cfg['limits'],'command_executed':False},indent=2)); return
     if os.name!='nt': p.error('Live enforcement is Windows-only and has not been validated on Windows yet.')
     if not uuid or not isinstance(uuid,str) or not uuid.startswith('GPU-'): p.error('Set explicit NVIDIA GPU UUID even for CPU-only tasks')
-    from telemetry import Sensors
+    from telemetry_isolation import IsolatedSensors
     env=os.environ.copy(); env['CUDA_VISIBLE_DEVICES']=uuid if task.vram_peak_mib else '-1'
     # Advisory for cooperative numerical libraries; OS job cap is authoritative.
     env['OMP_NUM_THREADS']=env['MKL_NUM_THREADS']='1'
@@ -177,24 +288,33 @@ def main():
     try:
         if err==183: p.error('Another controller is active in this Windows session.')
         try:
-            sensors = Sensors(uuid, nvml_sample_clock=cfg.get('nvml_sample_clock'))
             data_home = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local')
-            marker = acquire_cleanup_marker(data_home / 'LocalModelHost')
+            directory = data_home / 'LocalModelHost'
+            sensors = IsolatedSensors(uuid, cfg.get('nvml_sample_clock'))
+            worker_marker = acquire_cleanup_marker(directory, name='telemetry-cleanup.pending')
             try:
-                result = supervise(task,limits,sensors,WindowsJob,env=env)
-                marker.unlink()  # managed_job verified release before returning.
+                marker = acquire_cleanup_marker(directory)
+                try:
+                    result = supervise(task,limits,sensors,WindowsJob,env=env)
+                    marker.unlink()  # managed_job verified release before returning.
+                except CleanupError as exc:
+                    if exc.task_error is not None:
+                        print(f'Task error: {exc.task_error}', file=sys.stderr)
+                    print(f'Fail closed: {exc}', file=sys.stderr)
+                    if exc.retry_cleanup():
+                        marker.unlink()
+                        print('Job cleanup retry completed.', file=sys.stderr)
+                    else:
+                        print(f'Job cleanup retry failed: {exc.retry_error}', file=sys.stderr)
+                    raise SystemExit(2) from exc
             finally:
-                sensors.close()
-        except CleanupError as exc:
-            if exc.task_error is not None:
-                print(f'Task error: {exc.task_error}', file=sys.stderr)
-            print(f'Fail closed: {exc}', file=sys.stderr)
-            if exc.retry_cleanup():
-                marker.unlink()
-                print('Job cleanup retry completed.', file=sys.stderr)
-            else:
-                print(f'Job cleanup retry failed: {exc.retry_error}', file=sys.stderr)
-            raise SystemExit(2) from exc
+                # The application Job has already entered cleanup (and any retry).
+                if sensors.close():
+                    worker_marker.unlink()
+                else:
+                    print('Fail closed: telemetry Worker cleanup unconfirmed; the controller may stay active to retain pending native I/O', file=sys.stderr)
+                    if sys.exc_info()[0] is None:
+                        raise SystemExit(2)
         except Exception as exc: print(f'Fail closed: {exc}',file=sys.stderr); raise SystemExit(2)
     finally: k.CloseHandle(lock)
     print(json.dumps(result)); raise SystemExit(0 if result['status']=='completed' else 1)

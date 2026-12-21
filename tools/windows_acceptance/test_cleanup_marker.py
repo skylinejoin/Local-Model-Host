@@ -26,6 +26,12 @@ def invoke(state, fixture, factory):
     sys.path.insert(0, str(ROOT))
     import run
     from harness import FixedSensors
+    import telemetry_isolation
+
+    class FixtureSensors(FixedSensors):
+        # Exercise marker/Job lifecycle without creating a real telemetry Worker.
+        def close(self):
+            return True
 
     config = fixture / "config.json"
     config.write_text(json.dumps(dict(limits={}, task=dict(name="acceptance", command=command(fixture, "short")),
@@ -49,7 +55,7 @@ def invoke(state, fixture, factory):
                                      get_last_error=C.get_last_error)
     with (patch.object(run, "C", sandbox_ctypes),
           patch.object(run, "WindowsJob", factory),
-          patch.dict(sys.modules, {"telemetry": SimpleNamespace(Sensors=FixedSensors)}),
+          patch.object(telemetry_isolation, "IsolatedSensors", FixtureSensors),
           patch.dict(os.environ, {"LOCALAPPDATA": str(state)}),
           patch.object(sys, "argv", argv),
           redirect_stdout(out), redirect_stderr(err)):

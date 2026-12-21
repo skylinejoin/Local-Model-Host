@@ -7,6 +7,7 @@
 | [psutil](https://github.com/giampaolo/psutil/blob/master/LICENSE) | BSD-3-Clause | CPU telemetry |
 | [Python](https://docs.python.org/3/license.html) | Python/PSF license terms | Runtime and standard library |
 | [Windows Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects) | Microsoft platform API; system terms apply | Process-group control |
+| [NVIDIA nvidia-ml-py](https://pypi.org/project/nvidia-ml-py/) | BSD-3-Clause style license in NVIDIA package; confirm exact tested version | Python NVML bindings on Windows; independently installed, not bundled |
 | [NVIDIA nvidia-smi](https://docs.nvidia.com/deploy/nvidia-smi/index.html) | External vendor tool; its applicable terms remain in force | GPU telemetry |
 
 这是直接依赖及接口清单，不是完整 SBOM 或法律权属证明。实际安装版本及其传递依赖以各自随附许可证为准。将来分发二进制或模型前需重新审查。第三方商标归各权利人所有，无官方关联。

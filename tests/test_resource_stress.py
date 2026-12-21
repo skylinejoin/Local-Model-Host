@@ -218,13 +218,12 @@ class AdmissionDeadlineTests(unittest.TestCase):
         self.job.start.assert_not_called()
         self.job.close.assert_called_once_with()
 
-    def run_mock_windows_job(self, spawn_delay, assignment_delay, *, allow):
+    def run_mock_windows_job(self, spawn_delay, verification_delay, *, allow):
         self.sensor.sample.return_value = GOOD
         job = WindowsJob.__new__(WindowsJob)
         job.handle = 11
         job.proc = None
         job.k = Mock()
-        job.k.OpenProcess.return_value = 12
         from io import BytesIO
         job.epoch = 'test'
         job.assigned = job.start_used = False
@@ -236,14 +235,12 @@ class AdmissionDeadlineTests(unittest.TestCase):
 
         def spawn(*args):
             self.clock.sleep(spawn_delay)
+            self.clock.sleep(verification_delay)
             job.proc = proc
+            job.assigned = True
             return BytesIO()
 
-        def assign(*args):
-            self.clock.sleep(assignment_delay)
-            return True
-
-        job.k.AssignProcessToJobObject.side_effect = assign
+        job._reap_assigned = Mock()
         proc.stdin.close.side_effect = lambda: setattr(proc.stdin, "closed", True)
         with patch.object(job, '_launch_gate', side_effect=spawn), patch(
             "windows_job.Startup", return_value=None,
@@ -255,7 +252,7 @@ class AdmissionDeadlineTests(unittest.TestCase):
             for thread in tx.return_value.threads:
                 thread.is_alive.return_value = False
             result = self.run_supervisor()
-        job.k.AssignProcessToJobObject.assert_called_once_with(11, 12)
+        job._reap_assigned.assert_called_once_with()
         if allow:
             self.assertEqual(result, {"status": "completed", "exit_code": 0, "launch_status":"CREATED"})
             self.assertEqual(tx.call_args.args[2], 5_000_000_000)
@@ -263,7 +260,7 @@ class AdmissionDeadlineTests(unittest.TestCase):
             self.assert_timeout(result)
             tx.assert_not_called()
             proc.poll.assert_not_called()
-        self.assertEqual([call.args for call in job.k.CloseHandle.call_args_list], [(12,), (11,)])
+        self.assertEqual([call.args for call in job.k.CloseHandle.call_args_list], [(11,)])
         proc.stdin.close.assert_called_once_with()
         proc.wait.assert_called_once_with(timeout=10)
         proc.kill.assert_not_called()
@@ -271,7 +268,7 @@ class AdmissionDeadlineTests(unittest.TestCase):
     def test_windows_gate_spawn_exhausts_deadline(self):
         self.run_mock_windows_job(4.25, 0, allow=False)
 
-    def test_windows_job_assignment_reaches_deadline_exactly(self):
+    def test_windows_job_verification_reaches_deadline_exactly(self):
         self.run_mock_windows_job(1, 3, allow=False)
 
     def test_windows_gate_releases_just_before_deadline(self):
@@ -342,12 +339,12 @@ class ReleaseTimingTests(unittest.TestCase):
         self.assertEqual(result, {"status": "interrupted_unknown", "reason": "runtime limit"})
         sample_start, sample_end = trace.samples[-1]
         self.assertEqual(sample_start, trace.go_written_at)
-        sample_cost = sample_end - sample_start
-        # The next runtime check follows the sample and the existing one-second poll sleep.
-        self.assertEqual(trace.closed, trace.go_written_at + sample_cost + 1000)
+        self.assertGreaterEqual(sample_end, sample_start)
+        # The sample consumes budget; sleep is clipped to the absolute deadline.
+        self.assertEqual(trace.closed, trace.authorized_at + 1000)
         self.assertLess(trace.closed, trace.gate_receive_due)
         self.assertIsNone(trace.gate_received_at)
-        self.assertEqual(stats["runtime_overrun_ms"], {sample_cost: 1})
+        self.assertEqual(stats["runtime_overrun_ms"], {0: 1})
         self.assertEqual(stats["counts"]["gate_receive_at_or_after_deadline"], 0)
 
 
@@ -439,7 +436,11 @@ class WindowsJobCleanupTests(unittest.TestCase):
 
     def supervise_to_cleanup_failure(self):
         clock = Clock()
-        with patch.object(self.job, "start", side_effect=lambda *args, before_release: before_release()):
+        def start(*args, before_release):
+            before_release()
+            return {"status": "CREATED"}
+
+        with patch.object(self.job, "start", side_effect=start):
             with self.assertRaises(CleanupError) as caught:
                 supervise(
                     Task("cleanup", ["unused"]), Limits(stable_samples=1), Sensor(GOOD),

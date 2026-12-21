@@ -62,27 +62,25 @@ class ObservedJob(windows_job.WindowsJob):
             raise C.WinError(C.get_last_error())
         return dict(active=info.ActiveProcesses, total=info.TotalProcesses)
 
+    def _gate_argv(self, epoch, attempt, args, ack_handle):
+        argv = super()._gate_argv(epoch, attempt, args, ack_handle)
+        if self.scenario != "native":
+            return [*argv[:3], str(HERE / "test_processes.py"), "gate",
+                    str(self.directory), self.scenario, *argv[4:]]
+        return argv
+
     def _launch_gate(self, epoch, attempt, args, env):
-        create = subprocess.Popen
-
-        def launch(argv, *a, **kw):
-            self.note("gate_identity", dict(epoch=epoch, attempt=attempt))
-            if self.scenario != "native":
-                argv = [*argv[:3], str(HERE / "test_processes.py"), "gate",
-                        str(self.directory), self.scenario, *argv[4:]]
-            gate = create(argv, *a, **kw)
-            self.note("gate_pids", gate.pid)
-            return gate
-
-        with patch.object(windows_job.subprocess, "Popen", launch):
-            return super()._launch_gate(epoch, attempt, args, env)
+        self.note("gate_identity", dict(epoch=epoch, attempt=attempt))
+        ack = super()._launch_gate(epoch, attempt, args, env)
+        self.note("gate_pids", self.proc.pid)
+        return ack
 
     def start(self, args, env, *, before_release):
         self.starts += 1
         self.evidence["start_calls"] = self.starts
 
         def authorize():
-            self.watch(self.proc.pid)  # Called only after successful production assignment.
+            self.watch(self.proc.pid)  # Called only after verified production membership and resume.
             deadline = before_release()
             self.evidence["authorized_ns"] = time.monotonic_ns()
             self.evidence["deadline_ns"] = deadline

@@ -8,6 +8,7 @@ import time
 import uuid
 
 from gate_worker import VERSION, read_frame, write_frame
+from win32_gate_spawn import GateOwnershipError, GateProcess, bind as bind_gate_api
 
 ACK_TIMEOUT_NS = 2_000_000_000
 CLEANUP_TIMEOUT_NS = 5_000_000_000
@@ -138,12 +139,11 @@ class WindowsJob:
         for name, args, ret in [
             ('CreateJobObjectW',[C.c_void_p,W.LPCWSTR],W.HANDLE),
             ('SetInformationJobObject',[W.HANDLE,C.c_int,C.c_void_p,W.DWORD],W.BOOL),
-            ('AssignProcessToJobObject',[W.HANDLE,W.HANDLE],W.BOOL),
-            ('OpenProcess',[W.DWORD,W.BOOL,W.DWORD],W.HANDLE),
             ('TerminateJobObject',[W.HANDLE,W.UINT],W.BOOL),
             ('QueryInformationJobObject',[W.HANDLE,C.c_int,C.c_void_p,W.DWORD,C.c_void_p],W.BOOL),
             ('CloseHandle',[W.HANDLE],W.BOOL)]:
             f=getattr(k,name); f.argtypes=args; f.restype=ret
+        bind_gate_api(k)
         self.handle=k.CreateJobObjectW(None,None)
         if not self.handle: raise C.WinError(C.get_last_error())
         self.proc=None
@@ -162,47 +162,39 @@ class WindowsJob:
             raise
     def _set(self,kind,v):
         if not self.k.SetInformationJobObject(self.handle,kind,C.byref(v),C.sizeof(v)): raise C.WinError(C.get_last_error())
+    def _gate_argv(self, epoch, attempt, command, ack_handle):
+        return [sys.executable, '-I', '-S', str(Path(__file__).with_name('gate_worker.py')),
+                epoch, attempt, str(ack_handle), '--', *command]
+
     def _launch_gate(self, epoch, attempt, command, env):
-        import msvcrt
-        rfd, wfd = os.pipe()
+        self.proc = GateProcess(self.k)
+        # Once creation is attempted, verify the Job is empty on every exit.
+        self.assigned = True
+        ack = self.proc.open(
+            self.handle, lambda h: self._gate_argv(epoch, attempt, command, h), env)
         try:
-            handle = msvcrt.get_osfhandle(wfd)
-            os.set_handle_inheritable(handle, True)
-            info = subprocess.STARTUPINFO(lpAttributeList={'handle_list': [handle]})
-            self.proc = subprocess.Popen(
-                [sys.executable, '-I', '-S', str(Path(__file__).with_name('gate_worker.py')),
-                 epoch, attempt, str(handle), '--', *command],
-                stdin=subprocess.PIPE, bufsize=0, env=env, close_fds=True, startupinfo=info,
-                creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS,
-            )
-            return os.fdopen(rfd, 'rb', buffering=0)
+            self.proc.verify_job(self.handle)
+            self.proc.resume()
         except BaseException:
-            os.close(rfd)
+            ack.close()
             raise
-        finally:
-            os.close(wfd)
+        return ack
 
     def start(self, command, env, *, before_release):
         if self.start_used:
             raise RuntimeError('Job authorization is one-shot')
         self.start_used = True
         attempt = uuid.uuid4().hex
-        ack = self._launch_gate(self.epoch, attempt, command, env)
         try:
-            ph = self.k.OpenProcess(0x0100 | 0x0001, False, self.proc.pid)
-            if not ph:
-                raise C.WinError(C.get_last_error())
-            try:
-                if not self.k.AssignProcessToJobObject(self.handle, ph):
-                    raise C.WinError(C.get_last_error())
-                self.assigned = True
-            finally:
-                self.k.CloseHandle(ph)
+            ack = self._launch_gate(self.epoch, attempt, command, env)
+        except (OSError, GateOwnershipError) as error:
+            # No GO was sent. The managed Job must still prove cleanup before
+            # the supervisor returns this rejection or removes the marker.
+            return {'status': 'REJECTED', 'reason': str(error)}
+        try:
             deadline_ns = before_release()
         except BaseException:
             ack.close()
-            if not self.assigned:
-                self.proc.kill()
             raise
         self.startup = Startup(self.epoch, attempt, deadline_ns, self.proc, ack, time.monotonic_ns)
         outcome = self.startup.sent()
@@ -274,22 +266,30 @@ class WindowsJob:
 
         if proc is not None:
             try:
-                if not proc.stdin.closed:
+                if proc.stdin is not None and not proc.stdin.closed:
                     proc.stdin.close()
             except Exception as error:
                 errors.append(error)
             try:
+                if isinstance(proc, GateProcess) and not proc.resumed:
+                    # Handles also cover failed/unknown membership or resume.
+                    proc.kill()
                 try:
                     proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
-                    # The gate may still be alive, including after a failed assignment.
                     proc.kill()
                     proc.wait(timeout=10)
             except Exception as error:
                 errors.append(error)
             else:
-                if proc.stdin.closed:
-                    self.proc = None
+                if proc.stdin is None or proc.stdin.closed:
+                    try:
+                        if isinstance(proc, GateProcess):
+                            proc.release_handles()
+                    except Exception as error:
+                        errors.append(error)
+                    else:
+                        self.proc = None
         if startup and startup.threads[0].is_alive():
             startup.threads[0].join(timeout=.1)
             if startup.threads[0].is_alive():

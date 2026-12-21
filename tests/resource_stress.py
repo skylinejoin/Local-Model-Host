@@ -278,7 +278,7 @@ def measure(stats, episode, field, trace, result):
                for end in prelaunch[-4:]):
         counts["false_admission"] += 1
     if result.get("reason") == "runtime limit":
-        stats["runtime_overrun_ms"][trace.closed - trace.go_written_at - episode.runtime] += 1
+        stats["runtime_overrun_ms"][trace.closed - trace.authorized_at - episode.runtime] += 1
     if trace.fault_at is not None and result["status"] == "interrupted_unknown":
         counts["telemetry_fail_closed"] += 1
         stats["fault_to_close_ms"][trace.closed - trace.fault_at] += 1

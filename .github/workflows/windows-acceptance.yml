@@ -1,7 +1,7 @@
-name: Windows acceptance (test branch)
+name: Windows acceptance (test and candidate branches)
 on:
   push:
-    branches: [test/v0.2-windows-acceptance]
+    branches: [test/v0.2-windows-acceptance, release/v0.2-candidate]
   workflow_dispatch:
 
 permissions:
@@ -9,7 +9,9 @@ permissions:
 
 jobs:
   windows-acceptance:
-    if: github.ref == 'refs/heads/test/v0.2-windows-acceptance'
+    if: >-
+      github.ref == 'refs/heads/test/v0.2-windows-acceptance' ||
+      github.ref == 'refs/heads/release/v0.2-candidate'
     runs-on: windows-latest
     timeout-minutes: 8
     steps:
@@ -28,7 +30,7 @@ jobs:
       - name: Dry-run (no application)
         if: ${{ !cancelled() }}
         run: python run.py config.example.json
-      - name: Run native Windows acceptance
+      - name: Run hosted Windows acceptance (not physical hardware)
         if: ${{ !cancelled() }}
         run: python tools/windows_acceptance/acceptance.py --output acceptance-results
       - name: Upload native result and raw events
