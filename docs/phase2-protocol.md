@@ -40,11 +40,13 @@ stability at most once; even an intermediate high sample vetoes the batch.
 A source state is evaluated again before GO. The GO expiry is the earlier of
 the admission deadline and the required evidence's earliest expiry. This is
 not a GPU resource reservation. The ordinary threshold/hysteresis settings
-and configured poll defaults are unchanged; sampling remains synchronous in
-this minimal implementation. A slow native query may block the sampler, but
-cannot make earlier readings fresh or extend the GO authorization.
+and configured poll defaults are unchanged; driver calls are synchronous inside a separate, bounded telemetry Worker.
+The ordinary Supervisor never calls NVIDIA drivers directly. A slow native
+query may block its Worker but cannot extend earlier evidence or GO.
+CUPTI can use an explicit read-only elevated broker with a nested Worker Job;
+the Supervisor and managed application retain ordinary-user privileges.
 
-GPU utilization is preferred from NVIDIA's NVML sample cursor (requires a
+The default GPU utilization source uses NVIDIA's NVML sample cursor (requires a
 supported Windows driver and the `nvidia-ml-py` binding). Bootstrap drains
 historical samples without voting. A fast query, successful NVML call or a
 growing raw timestamp is not proof of age; `nvidia-smi` fallback values are
@@ -60,10 +62,14 @@ produces Unix-microsecond sample stamps and tested their correlation and
 age. It is not an NVIDIA guarantee. The mapper rejects implausible or
 discontinuous correlation and consumes a conservative lower bound, not an
 invented exact `observed_at`. Use the default diagnostic mode until then.
-The 400 ms GPU / 250 ms host and direct-memory TTL limits are preliminary;
-they have not been qualified on real Windows hardware.
+The 400 ms GPU / 250 ms host and direct-memory TTL limits are conservative
+configuration defaults, not universally qualified best values. The optional
+GB205/621.47 CUPTI profile uses independent 125 ms capture epochs with 10 ms
+windows and a conservative session-start age bound; QPC and the policy
+monotonic clock are checked separately. No actual observation time is invented.
+The R6 acceptance for a tested SHA is described in [the validation record](v0.2-validation.md).
 
-### Windows acceptance checklist (not executed by this implementation)
+### Windows acceptance checklist (repeat on the exact release candidate)
 
 1. In a disposable Windows session, install requirements, run unit tests and
    dry-run. Verify that an unvalidated source stays UNKNOWN, and use the NVML
@@ -75,6 +81,10 @@ they have not been qualified on real Windows hardware.
    verification is pending. Confirm Job active-count zero and marker removal.
 3. Confirm baseline CPU/memory settings stayed unchanged. Independently
    qualify query tails and sample TTLs, stale CPU/RAM during slow GPU calls,
-   pressure recovery and admission latency. The 300 ms unit simulation only
-   demonstrates aliasing; real GPU pulse coverage and Windows acceptance are
-   separate work and not established here.
+   pressure recovery and admission latency. The 300 ms unit simulation only demonstrates aliasing; physical pulse
+   evidence is separate and limited to its exact SHA, device and pulse phase.
+4. For the opt-in elevated broker, use identification-only named-pipe SQOS,
+   bind both PIDs and parent creation identity, require known system driver
+   paths and an isolated fixed dependency environment. Verify no external
+   executable fallback, no application elevation, no grant on failures,
+   and cleanup of the broker-owned Worker Job after ordinary parent death.

@@ -10,7 +10,8 @@ import io
 from types import MappingProxyType
 
 from policy import Evidence, GPU_FIELDS, HOST_FIELDS, Quality, Reading, Snapshot
-from telemetry_cupti import PROFILE as CUPTI_PROFILE, SOURCE as CUPTI_SOURCE, CuptiError, PMCollector
+from telemetry_cupti import (PROFILE as CUPTI_PROFILE, SOURCE as CUPTI_SOURCE,
+                             CuptiError, PMCollector, preload_verified_nvml)
 
 # Experimental hard TTL limits. They do not change the controller poll interval.
 HOST_TTL_NS = 250_000_000
@@ -166,8 +167,14 @@ class Sensors:
         if gpu_uuid:
             try:
                 import pynvml
+                if self.cupti_profile:
+                    preload_verified_nvml(pynvml)
             except ImportError:
                 pass
+            except (CuptiError, OSError, AttributeError, TypeError, ValueError) as error:
+                if not self.cupti_profile:
+                    raise
+                self.cupti_fault = str(error)[:350]
             else:
                 mapping = VerifiedUnixSampleClock(self.clock_ns) if nvml_sample_clock == 'verified-unix-us' else None
                 self.nvml = NvmlSource(pynvml, gpu_uuid, verified_sample_clock=mapping)
@@ -207,6 +214,19 @@ class Sensors:
         return self.cpu
 
     def _smi(self, t0, fallback=None):
+        # CUPTI can run inside a privileged GPU-only Worker. Never launch a
+        # PATH-resolved diagnostic executable there, even on an NVML failure.
+        if self.cupti_profile:
+            self.cupti_fault = self.cupti_fault or 'NVML unavailable; executable fallback disabled for CUPTI'
+            if self.cupti is not None:
+                self.cupti.close()
+                self.cupti = None
+            end = self.clock_ns()
+            epoch = fallback.source_epoch if fallback else 0
+            return (Reading(None, t0, end, 0, None, None, Quality.UNKNOWN,
+                            detail=self.cupti_fault, source=CUPTI_SOURCE),
+                    Reading(None, t0, end, epoch, None, None, Quality.UNKNOWN,
+                            detail=self.cupti_fault, source='NVML memory'))
         gpu = vram = None
         state = Quality.UNKNOWN
         detail = 'nvidia-smi has no source sample timestamp or identity'

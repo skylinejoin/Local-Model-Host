@@ -110,3 +110,82 @@ class ProfileTests(unittest.TestCase):
                     {'gpu_measurement_profile':PROFILE,'nvml_sample_clock':'verified-unix-us'},
                     {'gpu_measurement_profile':'typo'}):
             with self.assertRaises(ValueError):resolve_gpu_profile(cfg)
+
+
+class PrivilegedFallbackTests(unittest.TestCase):
+    def sensor(self):
+        s=Sensors.__new__(Sensors)
+        s.uuid='GPU-00000000-0000-0000-0000-000000000000'
+        s._configure(lambda:BASE)
+        s.cupti_profile=True
+        return s
+
+    def test_missing_nvml_never_executes_diagnostic(self):
+        from unittest.mock import patch
+        s=self.sensor()
+        with patch('telemetry.subprocess.run') as run:
+            rows,_=s._gpu_readings()
+            run.assert_not_called()
+        self.assertEqual(rows['gpu_pct'].quality,Quality.UNKNOWN)
+        self.assertEqual(rows['vram_free_mib'].quality,Quality.UNKNOWN)
+
+    def test_failed_nvml_never_executes_diagnostic(self):
+        from unittest.mock import patch
+        s=self.sensor()
+        lost=Reading(None,BASE,BASE,2,None,None,Quality.ERROR)
+        s.nvml=SimpleNamespace(sample=lambda clock:(None,BASE,BASE,lost,None))
+        collector=Mock();s.cupti=collector
+        with patch('telemetry.subprocess.run') as run:
+            rows,_=s._gpu_readings()
+            run.assert_not_called()
+        collector.close.assert_called_once()
+        self.assertEqual(rows['gpu_pct'].quality,Quality.UNKNOWN)
+        self.assertEqual(rows['vram_free_mib'].quality,Quality.UNKNOWN)
+
+    def test_nvml_binding_uses_fixed_system_path(self):
+        from unittest.mock import patch
+        from telemetry_cupti import preload_verified_nvml, NVML_PACKAGE_VERSION, SYSTEM_DRIVER_FLAGS
+        api=SimpleNamespace(nvmlLib=None)
+        with patch('telemetry_cupti.importlib.metadata.version',return_value=NVML_PACKAGE_VERSION), \
+             patch('telemetry_cupti.system_driver_path',return_value='/trusted/system32/nvml.dll') as path, \
+             patch('telemetry_cupti.C.CDLL') as loader, \
+             patch('telemetry_cupti.verify_module_path') as verify:
+            preload_verified_nvml(api)
+            path.assert_called_once_with('nvml.dll')
+            loader.assert_called_once_with('/trusted/system32/nvml.dll',winmode=SYSTEM_DRIVER_FLAGS)
+            verify.assert_called_once_with(loader.return_value,'/trusted/system32/nvml.dll')
+            self.assertIs(api.nvmlLib,loader.return_value)
+
+    def test_mismatched_loaded_module_refused_before_binding(self):
+        from unittest.mock import patch
+        from telemetry_cupti import preload_verified_nvml, NVML_PACKAGE_VERSION
+        api=SimpleNamespace(nvmlLib=None)
+        with patch('telemetry_cupti.importlib.metadata.version',return_value=NVML_PACKAGE_VERSION), \
+             patch('telemetry_cupti.system_driver_path',return_value='/trusted/system32/nvml.dll'), \
+             patch('telemetry_cupti.C.CDLL'), \
+             patch('telemetry_cupti.verify_module_path',side_effect=CuptiError('mismatch')):
+            with self.assertRaises(CuptiError):preload_verified_nvml(api)
+        self.assertIsNone(api.nvmlLib)
+
+    def test_nvml_wrong_version_or_preexisting_library_refused_without_loading(self):
+        from unittest.mock import patch
+        from telemetry_cupti import preload_verified_nvml, NVML_PACKAGE_VERSION
+        cases=[('wrong',SimpleNamespace(nvmlLib=None)),(NVML_PACKAGE_VERSION,SimpleNamespace(nvmlLib=object()))]
+        for version,api in cases:
+            with patch('telemetry_cupti.importlib.metadata.version',return_value=version), \
+                 patch('telemetry_cupti.C.CDLL') as loader:
+                with self.assertRaises(CuptiError):preload_verified_nvml(api)
+                loader.assert_not_called()
+
+    def test_system_driver_allowlist(self):
+        from telemetry_cupti import system_driver_path
+        with self.assertRaises(CuptiError):system_driver_path('../other.dll')
+
+    def test_process_local_dll_policy_excludes_current_directory(self):
+        from unittest.mock import patch
+        from telemetry_cupti import (restrict_worker_dll_search, LOAD_LIBRARY_SEARCH_SYSTEM32,
+                                     LOAD_LIBRARY_SEARCH_USER_DIRS)
+        k=Mock(); k.SetDefaultDllDirectories.return_value=True
+        with patch('telemetry_cupti.C.WinDLL',return_value=k,create=True):
+            restrict_worker_dll_search()
+        k.SetDefaultDllDirectories.assert_called_once_with(LOAD_LIBRARY_SEARCH_SYSTEM32|LOAD_LIBRARY_SEARCH_USER_DIRS)

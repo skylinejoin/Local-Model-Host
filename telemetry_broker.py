@@ -18,18 +18,39 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 from telemetry_broker_native import attach_process_functions,creation_time,pipe_peer,process_image
 from telemetry_isolation import IsolatedSensors,PENDING
 from telemetry_native import NativeWorker
-from telemetry_cupti import PROFILE as CUPTI_PROFILE
+from telemetry_cupti import PROFILE as CUPTI_PROFILE, system_directory
 from telemetry_wire import MAX_FRAME,check,decode,encode,identity,sample_frame,integer
 from run import is_elevated_windows
 
 IDLE_NS=15_000_000_000
 LOST_GRACE_NS=6_000_000_000
 MAX_REQUEST_NS=1_500_000_000
+SECURITY_SQOS_PRESENT=0x00100000
+SECURITY_IDENTIFICATION=0x00010000
+
+
+def connect_parent_pipe(w,address):
+    # An ordinary-user server must not be able to impersonate this elevated
+    # client for administrative access, even before the PID check completes.
+    flags=w.FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
+    return w.CreateFile(address,w.GENERIC_READ|w.GENERIC_WRITE,0,w.NULL,w.OPEN_EXISTING,flags,w.NULL)
+
+
+def privileged_worker_environment():
+    # Do not propagate untrusted CUDA/NVTX injection, DLL lookup or Python
+    # environment variables from the ordinary controller into this Worker.
+    # All dependencies and vendor libraries already have explicit paths.
+    directory=system_directory()
+    return {'SystemRoot':str(directory.parent),'WINDIR':str(directory.parent),
+            'PATH':str(directory),'CUDA_CACHE_DISABLE':'1'}
 
 def serve(pipe,session,generation,gpu,site_directory,clock=time.monotonic_ns):
     # Elevated Worker uses the base interpreter, no automatic site loading
     # or executable path supplied over the pipe.
-    s=IsolatedSensors(gpu,CUPTI_PROFILE,factory=lambda:NativeWorker(interpreter=sys.executable,site_directory=site_directory),allow_recovery=False)
+    s=IsolatedSensors(gpu,CUPTI_PROFILE,
+                      factory=lambda:NativeWorker(interpreter=sys.executable,site_directory=site_directory,
+                                                  environment=privileged_worker_environment()),
+                      allow_recovery=False)
     clean=False
     try:
         pipe.send_bytes(encode(dict(identity(session,generation,0),kind='ready')))
@@ -98,7 +119,7 @@ def main():
     stopped=threading.Event()
     try:
         if creation_time(k,parent)!=created or k.WaitForSingleObject(parent,0)!=258 or process_image(k,parent)!=Path(base).resolve():return 3
-        h=w.CreateFile(address,w.GENERIC_READ|w.GENERIC_WRITE,0,w.NULL,w.OPEN_EXISTING,w.FILE_FLAG_OVERLAPPED,w.NULL)
+        h=connect_parent_pipe(w,address)
         if pipe_peer(k,h,server=True)!=parent_pid:
             w.CloseHandle(h);return 3
         w.SetNamedPipeHandleState(h,w.PIPE_READMODE_MESSAGE,None,None)

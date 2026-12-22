@@ -138,3 +138,22 @@ class BrokerCleanupProofTests(unittest.TestCase):
     def test_verified_zero_confirms_cleanup(self):
         n=self.check_exit(0,True);n.reap(NOW);self.assertIsNone(n.broker_process)
 
+
+class PrivilegeBoundaryTests(unittest.TestCase):
+    def test_pipe_client_does_not_grant_impersonation(self):
+        from telemetry_broker import connect_parent_pipe, SECURITY_SQOS_PRESENT, SECURITY_IDENTIFICATION
+        w=SimpleNamespace(FILE_FLAG_OVERLAPPED=0x40000000,GENERIC_READ=1,GENERIC_WRITE=2,NULL=None,OPEN_EXISTING=3,CreateFile=Mock())
+        connect_parent_pipe(w,'pipe-address')
+        w.CreateFile.assert_called_once_with('pipe-address',3,0,None,3,
+                                               0x40000000|SECURITY_SQOS_PRESENT|SECURITY_IDENTIFICATION,None)
+
+    def test_worker_environment_does_not_inherit_injection_or_lookup_paths(self):
+        from pathlib import PureWindowsPath
+        from telemetry_broker import privileged_worker_environment
+        with patch.dict('os.environ',{'CUDA_INJECTION64_PATH':'evil','NVTX_INJECTION64_PATH':'evil',
+                                      'PATH':'evil','WINDIR':'evil','PYTHONPATH':'evil','ProgramFiles':'evil'}), \
+             patch('telemetry_broker.system_directory',return_value=PureWindowsPath('C:/Windows/System32')):
+            env=privileged_worker_environment()
+        self.assertEqual(set(env),{'SystemRoot','WINDIR','PATH','CUDA_CACHE_DISABLE'})
+        self.assertEqual(env['PATH'],r'C:\Windows\System32')
+        self.assertEqual(env['SystemRoot'],r'C:\Windows')

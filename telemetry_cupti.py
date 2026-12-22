@@ -7,6 +7,7 @@ The experimental caller must explicitly select this distinct measurement profile
 All GPU operations belong in the isolated telemetry worker.
 """
 import ctypes as C
+from ctypes import wintypes as W
 import importlib.metadata
 import math
 import os
@@ -26,12 +27,96 @@ SOURCE = 'CUPTI PM experimental'
 PROFILE = 'experimental-cupti-pm-v1'
 # Only the exact NVIDIA library release exercised by the native diagnostic.
 PACKAGE_VERSION = '13.5.76'
+NVML_PACKAGE_VERSION = '13.620.70'
 CUPTI_VERSION = 130501
+# Never search inherited PATH, working directory or application directories
+# to resolve the system driver in the elevated sampling Worker.
+LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
+LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR = 0x00000100
+LOAD_LIBRARY_SEARCH_USER_DIRS = 0x00000400
+SYSTEM_DRIVER_FLAGS = LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
 S, V, I, U, U64, B, STR = C.c_size_t, C.c_void_p, C.c_int, C.c_uint32, C.c_uint64, C.c_uint8, C.c_char_p
 STRS, DBL = C.POINTER(STR), C.POINTER(C.c_double)
 
 class CuptiError(RuntimeError):
     pass
+
+
+def system_directory():
+    """Obtain the Windows system directory from Win32, not process environment."""
+    k = C.WinDLL('kernel32.dll', use_last_error=True,
+                 winmode=LOAD_LIBRARY_SEARCH_SYSTEM32)
+    f = k.GetSystemDirectoryW
+    f.argtypes, f.restype = [W.LPWSTR, W.UINT], W.UINT
+    buffer = C.create_unicode_buffer(32768)
+    n = f(buffer, len(buffer))
+    if not 0 < n < len(buffer):
+        raise CuptiError('system driver directory unavailable')
+    directory = Path(buffer.value)
+    if not directory.is_absolute():
+        raise CuptiError('system driver directory is not absolute')
+    return directory
+
+
+def system_driver_path(name):
+    if name not in ('nvml.dll', 'nvcuda.dll'):
+        raise CuptiError('unexpected system driver name')
+    return system_directory() / name
+
+
+def module_path(handle):
+    k = C.WinDLL('kernel32.dll', use_last_error=True,
+                 winmode=LOAD_LIBRARY_SEARCH_SYSTEM32)
+    f = k.GetModuleFileNameW
+    f.argtypes, f.restype = [W.HMODULE, W.LPWSTR, W.DWORD], W.DWORD
+    buffer = C.create_unicode_buffer(32768)
+    n = f(handle, buffer, len(buffer))
+    if not 0 < n < len(buffer):
+        raise CuptiError('cannot verify loaded module identity')
+    return Path(buffer.value).resolve(strict=True)
+
+
+def verify_module_path(library, expected):
+    actual = module_path(library._handle)
+    expected = Path(expected).resolve(strict=True)
+    if actual != expected and not os.path.samefile(actual, expected):
+        raise CuptiError('loaded module path does not match qualified library')
+
+
+def restrict_worker_dll_search():
+    """Process-local DLL policy for the disposable GPU-only Worker.
+
+    A vendor DLL may itself dynamically load another library by basename.
+    Exclude cwd, application directory and PATH from that default search;
+    enable only System32 and explicitly added trusted SDK directories.
+    No registry or machine-wide setting is modified.
+    """
+    k = C.WinDLL('kernel32.dll', use_last_error=True,
+                 winmode=LOAD_LIBRARY_SEARCH_SYSTEM32)
+    f = k.SetDefaultDllDirectories
+    f.argtypes, f.restype = [W.DWORD], W.BOOL
+    if not f(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS):
+        raise CuptiError('cannot restrict Worker DLL search')
+
+
+def preload_verified_nvml(api):
+    """Pin the qualified binding and prevent its env-derived DLL fallback.
+
+    The tested nvidia-ml-py implementation skips _LoadNvmlLibrary's WINDIR /
+    ProgramFiles lookup when nvmlLib already contains a library handle.
+    Require a clean binding, load only the Windows system driver, and fail
+    closed on a different binding version rather than guessing its internals.
+    """
+    try:
+        version = importlib.metadata.version('nvidia-ml-py')
+    except importlib.metadata.PackageNotFoundError as exc:
+        raise CuptiError('qualified NVML binding missing') from exc
+    if version != NVML_PACKAGE_VERSION or not hasattr(api, 'nvmlLib') or api.nvmlLib is not None:
+        raise CuptiError('unqualified or previously loaded NVML binding')
+    expected = system_driver_path('nvml.dll')
+    library = C.CDLL(str(expected), winmode=SYSTEM_DRIVER_FLAGS)
+    verify_module_path(library, expected)
+    api.nvmlLib = library
 
 @dataclass(frozen=True)
 class Capture:
@@ -86,6 +171,7 @@ class PMCollector:
         self.failed=False
         if os.name!='nt':
             raise CuptiError('Windows-only CUPTI profile')
+        restrict_worker_dll_search()
         if dll_directory is None:
             try:
                 dist=importlib.metadata.distribution('nvidia-cuda-cupti')
@@ -97,8 +183,12 @@ class PMCollector:
         directory=Path(dll_directory).resolve(strict=True)
         self.dll_handle=os.add_dll_directory(str(directory))
         try:
-            self.p=C.WinDLL(str(directory/'cupti64_13.dll'))
-            self.cu=C.WinDLL('nvcuda.dll')
+            sdk_path=directory/'cupti64_13.dll'
+            cuda_path=system_driver_path('nvcuda.dll')
+            self.p=C.WinDLL(str(sdk_path),winmode=SYSTEM_DRIVER_FLAGS)
+            verify_module_path(self.p,sdk_path)
+            self.cu=C.WinDLL(str(cuda_path),winmode=SYSTEM_DRIVER_FLAGS)
+            verify_module_path(self.cu,cuda_path)
             if self.cu.cuInit(0)!=0:raise CuptiError('CUDA initialization')
             version=U()
             if self.p.cuptiGetVersion(C.byref(version))!=0 or version.value!=CUPTI_VERSION:

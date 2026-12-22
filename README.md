@@ -2,14 +2,14 @@
 
 面向 Windows + NVIDIA 电脑的单任务资源准入工具。它先检查资源，再尝试启动一条你明确指定、可信且可丢弃的命令；压力过高、遥测失效或运行超时，会尝试回收它创建的进程树。它不接管游戏进程，不是模型服务器，也不是安全沙箱。
 
-**状态：待验收候选，尚未正式发布。** 此仓库的历史 Windows 记录不等于当前提交通过实机验收。第一次请用配置预演，不要带真实工作负载。
+**版本状态：以 [GitHub Releases](https://github.com/skylinejoin/Local-Model-Host/releases) 的标签、完整 SHA 和对应验收证据为准。** 实时执行始终需要显式选择，第一次请用配置预演，不要带真实工作负载。
 
 ## 功能与限制
 
 | 能力 | 当前行为 |
 | --- | --- |
 | CPU 与提交内存 | Windows Job Object 限制受管进程树的 CPU 速率和提交内存。提交内存不是 RSS，也不是整机物理 RAM 硬限额。 |
-| NVIDIA GPU 与显存 | 按 GPU UUID 观察整卡利用率和可用显存。仅可信、去重且未过期的样本才参与准入；它不限制某个进程的 GPU 算力、显存或内存带宽。 |
+| NVIDIA GPU 与显存 | 按 GPU UUID 观察已选配的设备级 GPU 指标和可用显存；CUPTI 测量不等同 NVML 整卡 kernel-busy 指标。仅可信、去重且未过期的样本才参与准入；它不限制某个进程的 GPU 算力、显存或内存带宽。 |
 | 准入与回收 | 启动前需要连续健康样本及最后复检；Gate 开始运行前核对 Job 归属。超时或状态不明时不会盲目重发授权。 |
 | 平台范围 | Linux 可预演、跑单测和模拟，不提供原生 Job 限制；没有 AMD/Intel GPU 实时支持。 |
 | 不包含 | 驻留模型、多任务队列、ComfyUI/TTS/LLM 专用适配器、自动识别游戏、帧时间闭环、无损抢占和任务续跑。 |
@@ -46,7 +46,7 @@ git rev-parse HEAD
 1. 把示例复制为本机配置，保持原件不变。不提交本机的命令、路径和设备信息。
 2. 用 NVIDIA 驱动带的 `nvidia-smi -L` 查设备 UUID，填写 `gpu_uuid`。这只确认设备身份，不证明样本新鲜。
 3. 将 `task.command` 写成参数数组：第一个元素建议为可信解释器或程序的绝对路径，后面逐个写参数；不要拼成一条 Shell 字符串。只用短时、可丢弃的命令。
-4. 只有在同一设备、驱动及 API 的样本时间戳、时钟关联和身份都拿到原生证据后，才给本机配置启用相应时钟 profile（当前实验值 `verified-unix-us`）。普通 `nvidia-smi` 数值只是诊断，换 UUID 不会让未知样本变成可信。 时钟关联出现矛盾后，该 Worker 的时钟 profile 永久撤销；异常重启 Worker 也不继承旧资格。重新运行前必须重新验证来源，不可仅依靠预热恢复资格。**即使任务纯 CPU，当前 live 也要求可信 GPU 遥测。**
+4. 只有在同一设备、驱动及 API 的样本时效、身份和许可都经过验证后，才启用对应实时采集 profile。已验证 RTX 5070 Ti Laptop / 621.47 的独立 CUPTI broker 路径见下文；历史 NVML 时钟 profile `verified-unix-us` 不应在该环境启用。普通 `nvidia-smi` 数值只是诊断，换 UUID 不会让未知样本变成可信。 时钟关联出现矛盾后，该 Worker 的时钟 profile 永久撤销；异常重启 Worker 也不继承旧资格。重新运行前必须重新验证来源，不可仅依靠预热恢复资格。**即使任务纯 CPU，当前 live 也要求可信 GPU 遥测。**
 5. 先再做一次无选项预演。实际执行入口是 `python run.py config.local.json --execute-experimental`。没有可信源就保留预演模式，不放宽阈值或强行启用时钟 profile。
 
 ### 配置字段与默认值
@@ -145,10 +145,10 @@ nvidia-smi -L
 | `simulate.py`、`tests/`、`tools/windows_acceptance/` | 离线策略模拟、自动回归和 Windows 验收夹具 |
 
 
-## Experimental CUPTI GPU measurement profile (candidate only)
+## Experimental direct CUPTI GPU measurement profile
 
 The default GPU telemetry behavior is unchanged and remains fail-closed if NVML freshness cannot be established.
-An explicitly selected alternative profile is **experimental**, not interchangeable with NVML utilization or a formal release acceptance result.
+An explicitly selected alternative profile is **experimental**, not interchangeable with NVML utilization, and its validation does not extend to untested hardware or drivers.
 
 - Currently restricted to the measured GB205 architecture, NVIDIA driver 621.47 and CUPTI library version 13.5.1 (optional official Windows package `nvidia-cuda-cupti==13.5.76`). No vendor binaries are included.
 - In an isolated Python environment, install the optional package only if intentionally evaluating this profile. Set `"gpu_measurement_profile": "experimental-cupti-pm-v1"` in a separate config; remove `nvml_sample_clock` if set.
@@ -156,18 +156,21 @@ An explicitly selected alternative profile is **experimental**, not interchangea
 - A new single-pass 125ms capture session collects 10ms hardware windows. The initial partial sample is discarded. All complete windows must be contiguous, in the capture interval, finite and non-overflowed; the GPU sample identity is the independent capture sequence. QPC is used only for hardware-window checks. The existing controller monotonic clock separately establishes conservative age and deadline, charging a policy-clock tick against the 400ms TTL. No observation timestamp is invented.
 - The metric is the maximum of GR- and SM-active-cycle percentages over the session, with raw NVML utilization and observed NVML batch peaks as additional busy-only vetoes. It is **not** equivalent to NVML kernel busy percentage and does not prove all engines idle. Original admission/stop thresholds, CPU/RAM/VRAM requirements, final fresh sample gate, runtime deadlines and cleanup mechanisms remain unchanged.
 - Driver/permission/API/session failures latch UNKNOWN for the current worker. Worker replacement cannot inherit the profile's previous qualification. The optional profiling session is exclusive and may conflict with other tooling; no game frame-time guarantee, full hardware coverage, or broad driver compatibility is claimed.
-- Current physical evidence: device-level idle windows, external CUDA and D3D11 copy pulses, a measured 300ms CUDA high-utilization pulse and independent clock-domain validation. Administrator **diagnostic only**, with a fixed harmless placeholder and default resource thresholds, demonstrated real successful creation/exit and complete Worker cleanup while idle, and real refusal at the final GO check during a 300ms CUDA pulse (92.57% reading). A normal-user probe on the same machine failed closed on driver permissions. The default one-second supervisor polling can miss a burst between observations; this is not a hard real-time guarantee. Full normal-user positive acceptance and release approval are still pending. A dry run only previews config and does not perform GPU sampling.
-## 隔离管理员采集进程（实验候选）
+- Current physical evidence: device-level idle windows, external CUDA and D3D11 copy pulses, a measured 300ms CUDA high-utilization pulse and independent clock-domain validation. Administrator **diagnostic only**, with a fixed harmless placeholder and default resource thresholds, demonstrated real successful creation/exit and complete Worker cleanup while idle, and real refusal at the final GO check during a 300ms CUDA pulse (92.57% reading). A normal-user probe using the **direct** profile on the same machine failed closed on driver permissions; the separate broker profile below can obtain counters without elevating the application. The default one-second supervisor polling can miss a burst between observations; this is not a hard real-time guarantee. A dry run only previews config and does not perform GPU sampling.
+## 隔离管理员采集进程（实验性实时模式）
 
 `gpu_measurement_profile: "experimental-cupti-broker-v1"` 可在保持 NVIDIA 默认计数器限制的情况下使用独立管理员采集。Supervisor、Gate、Job 和用户指定的应用始终由**普通权限**控制器启动；如果控制器自身已提权，CLI 拒绝。不要对不可信 checkout、解释器或依赖授予 UAC 权限。
 
-- 使用独立、可信的 Python venv，预先安装已固定的官方 CUPTI 可选依赖。普通权限运行 `run.py config.json --execute-experimental`；选配 broker profile 后，系统将对固定只读采集进程进行一次 UAC 确认。拒绝或无法确认时不会启动应用，不会自动再次请求提权。
-- 普通控制器创建随机的一次性本机消息管道，验证 ShellExecuteEx 返回进程句柄对应的连接 PID；broker 验证管道服务器 PID、父进程创建时间、实际基础解释器路径。跨进程消息仅允许有界 sample/close，严格会话、代、请求编号和 deadline，禁止通过 IPC 指定应用命令。
-- 特权端通过固定基础解释器和 `-I -S -B` 运行，依赖目录取普通控制器自己的可信 venv，不运行 .pth / sitecustomize；采集 Worker 本身在 broker 私有 kill-on-close Job 中。仅 broker 能读硬件计数器，不托管实际 AI Job。源发生权限/独占冲突、超时或数据异常，一律 UNKNOWN 并且不自动重新放行。Broker 失联、父进程退出或长期无请求时 watchdog 终止采集；正常退出代码 0 仅在嵌套 Worker Job 正向回收确认后返回。无法确认时保留清理标记。
+- 使用独立、可信的 Python venv，预先安装已固定的官方 CUPTI 可选依赖。普通权限运行 `python run.py config.cupti.local.json --execute-experimental`；选配 broker profile 后，系统将对固定只读采集进程进行一次 UAC 确认。拒绝或无法确认时不会启动应用，不会自动再次请求提权。
+- 普通控制器创建随机的一次性本机消息管道，验证 ShellExecuteEx 返回进程句柄对应的连接 PID；broker 验证管道服务器 PID、父进程创建时间、实际基础解释器路径，并在连接时明确限制客户端模拟级别（Identification），不向普通权限服务器授予管理员模拟能力。跨进程消息仅允许有界 sample/close，严格会话、代、请求编号和 deadline，禁止通过 IPC 指定应用命令。
+- 特权端通过固定基础解释器和 `-I -S -B` 运行，依赖目录取普通控制器自己的可信 venv，不运行 .pth / sitecustomize；采集 Worker 本身在 broker 私有 kill-on-close Job 中。仅 broker 能读硬件计数器，不托管实际 AI Job。特权 Worker 不继承外部 CUDA/NVTX 注入与 PATH/Python 查找环境，固定验证 NVML 绑定版本（13.620.70）及实际加载模块身份，从系统目录加载 NVML/CUDA；采集 Worker 使用进程内受限 DLL 查找策略（不改全局设置）；CUPTI 模式缺失 NVML 时不得启动 nvidia-smi 等外部程序，直接 UNKNOWN。源发生权限/独占冲突、超时或数据异常，一律 UNKNOWN 并且不自动重新放行。Broker 失联、父进程退出或长期无请求时 watchdog 终止采集；正常退出代码 0 仅在嵌套 Worker Job 正向回收确认后返回。无法确认时保留清理标记。
 - CUPTI profile 在完成实际 GPU 捕获后重新查询 VRAM 和主机 RAM/CPU 字段，将各自独立有效期保留下来，不把旧数据重新标记为新鲜。默认资源阈值、轮询间隔、原有 Deadline 和 Job 回收策略不变。
-- 此为候选实现，不承诺对任意本地恶意程序构建了系统级安全沙箱。正式部署须信任发布内容、解释器及依赖的完整性；不改变 NVIDIA 或 Windows 全局设置。不等同于所有 GPU、驱动、所有 GPU 引擎和游戏帧时间的完整保证。
+- 此为限定配置的实验性实时实现，不承诺对任意本地恶意程序构建了系统级安全沙箱。正式部署须信任发布内容、解释器及依赖的完整性；不改变 NVIDIA 或 Windows 全局设置。不等同于所有 GPU、驱动、所有 GPU 引擎和游戏帧时间的完整保证。
 
 
-已提供独立示例 `config.cupti.example.json` 和可选依赖清单 `requirements-cupti.txt`。在普通权限的可信 venv 中可使用 `python -m pip install -r requirements.txt -r requirements-cupti.txt`（仅 Windows），将示例文件复制为自己的配置并替换 UUID，再执行 `python run.py config.json` 预览或 `python run.py config.json --execute-experimental` 明确运行。UAC 只授权只读 broker，不授权配置中的应用命令。
+已提供独立示例 `config.cupti.example.json` 和可选依赖清单 `requirements-cupti.txt`。在普通权限的可信 venv 中可使用 `python -m pip install -r requirements.txt -r requirements-cupti.txt`（仅 Windows），将 `config.cupti.example.json` 复制为已忽略的 `config.cupti.local.json` 并替换 UUID，再执行 `python run.py config.cupti.local.json` 预览或 `python run.py config.cupti.local.json --execute-experimental` 明确运行。UAC 只授权只读 broker，不授权配置中的应用命令。
 
-实机证据：正常权限 CLI 在默认阈值下启动已知无害占位程序（应用自身确认非管理员、exit 0、清理标记归零）；300ms 压力最终 GO 读取新鲜 91.83% 而拒绝且回收；故障注入终止本测试普通父进程后，已识别的管理员 broker PID 和两名采集后代均退出。以上是限定设备/驱动的测试，不等同于所有平台验证。
+历史精确源码验收（见 [V0.2 验收记录](docs/v0.2-validation.md)）：正常权限 CLI 在默认阈值下启动已知无害占位程序（应用自身确认非管理员、exit 0、清理标记归零）；300ms 压力最终 GO 读取新鲜 91.83% 而拒绝且回收；故障注入终止本测试普通父进程后，已识别的管理员 broker PID 和两名采集后代均退出。以上是限定设备/驱动的测试，不等同于所有平台验证。
+
+
+发布前最后审查增加了特权边界补强；对应变更的 Windows 原生复验状态见验收记录。只有最终发布 SHA 取得必要物理和 CI 证据才可以解除 HOLD。

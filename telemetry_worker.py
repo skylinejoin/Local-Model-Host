@@ -41,9 +41,10 @@ def main():
     from telemetry import Sensors
     handle, session, generation, uuid, profile = sys.argv[1:6]
     if len(sys.argv) == 7:
-        from telemetry_cupti import PROFILE as CUPTI_PROFILE
+        from telemetry_cupti import PROFILE as CUPTI_PROFILE, restrict_worker_dll_search
         if profile != CUPTI_PROFILE or not sys.flags.no_site or not sys.flags.isolated:
             raise SystemExit(2)
+        restrict_worker_dll_search()
         # Explicit dependency directory, no .pth files or sitecustomize.
         site = Path(sys.argv[6]).resolve(strict=True)
         if not site.is_dir() or site.name.lower() != 'site-packages': raise SystemExit(2)

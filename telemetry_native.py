@@ -19,9 +19,10 @@ IO_NAMES = ('connect_op', 'read_op', 'write_op')
 
 
 class NativeWorker:
-    def __init__(self, interpreter=None, site_directory=None):
+    def __init__(self, interpreter=None, site_directory=None, environment=None):
         self.interpreter = interpreter or sys.executable
         self.site_directory = site_directory
+        self.environment = environment
         self.k = None
         self.job = None
         self.proc = None
@@ -91,7 +92,7 @@ class NativeWorker:
             argv = [self.interpreter, *flags, str(script or Path(__file__).with_name('telemetry_worker.py')),
                     str(child), session, str(generation), gpu, profile or '']
             if self.site_directory: argv.append(self.site_directory)
-            p._create(self.job, argv, (*std, child), None)
+            p._create(self.job, argv, (*std, child), self.environment)
         finally:
             os.close(fd)
             p._close_aux()

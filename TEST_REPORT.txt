@@ -1,3 +1,6 @@
+Historical initial baseline report (22 tests; not current release evidence).
+For current candidate results see docs/v0.2-validation.md.
+
 Linux / Python 3.13.5
 test_admission_timeout (test_policy.Tests.test_admission_timeout) ... ok
 test_commit (test_policy.Tests.test_commit) ... ok
