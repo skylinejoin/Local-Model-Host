@@ -10,6 +10,7 @@ import io
 from types import MappingProxyType
 
 from policy import Evidence, GPU_FIELDS, HOST_FIELDS, Quality, Reading, Snapshot
+from telemetry_cupti import PROFILE as CUPTI_PROFILE, SOURCE as CUPTI_SOURCE, CuptiError, PMCollector
 
 # Experimental hard TTL limits. They do not change the controller poll interval.
 HOST_TTL_NS = 250_000_000
@@ -159,21 +160,25 @@ class Sensors:
         self.k.GlobalMemoryStatusEx.argtypes = [C.POINTER(Memory)]
         self.k.GlobalMemoryStatusEx.restype = W.BOOL
         self._configure(time.monotonic_ns)
-        if nvml_sample_clock not in (None, 'verified-unix-us'):
+        if nvml_sample_clock not in (None, 'verified-unix-us', CUPTI_PROFILE):
             raise ValueError('unknown NVML sample clock profile')
+        self.cupti_profile = nvml_sample_clock == CUPTI_PROFILE
         if gpu_uuid:
             try:
                 import pynvml
             except ImportError:
                 pass
             else:
-                mapping = VerifiedUnixSampleClock(self.clock_ns) if nvml_sample_clock else None
+                mapping = VerifiedUnixSampleClock(self.clock_ns) if nvml_sample_clock == 'verified-unix-us' else None
                 self.nvml = NvmlSource(pynvml, gpu_uuid, verified_sample_clock=mapping)
 
     def _configure(self, clock_ns):
         self.clock_ns = clock_ns
         self.required = HOST_FIELDS + (GPU_FIELDS if self.uuid else ())
         self.nvml = None
+        self.cupti_profile = False
+        self.cupti = None
+        self.cupti_fault = None
         self.serial = 0
         self.cpu_last_call = None
         self.cpu = None
@@ -228,6 +233,40 @@ class Sensors:
         return (Reading(gpu, t0, end, epoch, None, None, state, detail=detail, source='nvidia-smi'),
                 Reading(vram, t0, end, epoch, None, None, state, detail=detail, source='nvidia-smi'))
 
+    def _cupti_reading(self, nvml_peak):
+        t0 = self.clock_ns()
+        try:
+            if self.cupti_fault:
+                raise CuptiError(self.cupti_fault)
+            driver = self.nvml.api.nvmlSystemGetDriverVersion()
+            if isinstance(driver, bytes):
+                driver = driver.decode('ascii')
+            if driver != '621.47':
+                raise CuptiError('unqualified NVIDIA driver for experimental CUPTI profile')
+            if self.cupti is None:
+                self.cupti = PMCollector(self.uuid, clock=self.clock_ns)
+            sample = self.cupti.sample()
+            # Old NVML values never grant freshness; they can only add a
+            # conservative pressure veto to the new, bounded CUPTI reading.
+            raw = self.nvml.api.nvmlDeviceGetUtilizationRates(self.nvml.device).gpu
+            end = self.clock_ns()
+            if not 0 <= raw <= 100 or end >= sample.expires_at:
+                raise CuptiError('invalid veto or expired capture')
+            value = max(sample.value, raw, nvml_peak or 0)
+            return Reading(value, sample.begin, end, 0, sample.sample_id,
+                           sample.expires_at, Quality.FRESH,
+                           detail='experimental GR/SM device cycles; NVML busy veto only',
+                           source=CUPTI_SOURCE, sample_id_domain='cupti_capture_epoch')
+        except (CuptiError, OSError, ValueError, AttributeError, TypeError,
+                self.nvml.api.NVMLError) as error:
+            self.cupti_fault = str(error)[:350]
+            # Never recover a failed privilege/sampling profile automatically.
+            if self.cupti is not None:
+                self.cupti.close()
+                self.cupti = None
+            return Reading(None, t0, self.clock_ns(), 0, None, None,
+                           Quality.UNKNOWN, detail=self.cupti_fault, source=CUPTI_SOURCE)
+
     def sample(self):
         self.serial += 1
         cpu = self._cpu()
@@ -253,8 +292,12 @@ class Sensors:
             if self.nvml is not None:
                 free, a, b, utilization, peak = self.nvml.sample(self.clock_ns)
                 if free is not None:
+                    memory_epoch = utilization.source_epoch
+                    if self.cupti_profile:
+                        utilization = self._cupti_reading(peak)
+                        peak = utilization.value
                     readings['gpu_pct'] = utilization
-                    readings['vram_free_mib'] = Reading(free, a, b, utilization.source_epoch,
+                    readings['vram_free_mib'] = Reading(free, a, b, memory_epoch,
                                                        self.serial, a + HOST_TTL_NS, Quality.FRESH,
                                                        source='NVML memory')
                 else:
@@ -266,5 +309,9 @@ class Sensors:
                         evidence=evidence)
 
     def close(self):
-        if self.nvml:
-            self.nvml.close()
+        try:
+            if self.cupti:
+                self.cupti.close()
+        finally:
+            if self.nvml:
+                self.nvml.close()

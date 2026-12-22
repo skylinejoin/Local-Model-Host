@@ -294,14 +294,61 @@ def acquire_cleanup_marker(directory, *, name='live-cleanup.pending'):
     return marker
 
 
+def is_elevated_windows():
+    # Query token elevation directly. Failure cannot be interpreted as
+    # an unprivileged process. Do not start arbitrary jobs with an elevated
+    # controller just to collect restricted hardware counters.
+    from ctypes import wintypes as W
+    k, adv = C.WinDLL('kernel32', use_last_error=True), C.WinDLL('advapi32', use_last_error=True)
+    k.GetCurrentProcess.argtypes = []; k.GetCurrentProcess.restype = W.HANDLE
+    k.CloseHandle.argtypes = [W.HANDLE]; k.CloseHandle.restype = W.BOOL
+    adv.OpenProcessToken.argtypes = [W.HANDLE,W.DWORD,C.POINTER(W.HANDLE)]
+    adv.OpenProcessToken.restype = W.BOOL
+    adv.GetTokenInformation.argtypes = [W.HANDLE,C.c_int,C.c_void_p,W.DWORD,C.POINTER(W.DWORD)]
+    adv.GetTokenInformation.restype = W.BOOL
+    token = W.HANDLE()
+    if not adv.OpenProcessToken(k.GetCurrentProcess(), 0x0008, C.byref(token)):
+        raise OSError(C.get_last_error(), 'OpenProcessToken')
+    try:
+        elevated, returned = W.DWORD(), W.DWORD()
+        if not adv.GetTokenInformation(token, 20, C.byref(elevated), C.sizeof(elevated), C.byref(returned)):
+            raise OSError(C.get_last_error(), 'GetTokenInformation(TokenElevation)')
+        if returned.value != C.sizeof(elevated) or elevated.value not in (0,1):
+            raise RuntimeError('invalid TokenElevation')
+        return bool(elevated.value)
+    finally:
+        if not k.CloseHandle(token):
+            raise OSError(C.get_last_error(), 'CloseHandle(token)')
+
+
+def resolve_gpu_profile(cfg):
+    from telemetry_cupti import PROFILE as CUPTI_PROFILE
+    legacy, profile = cfg.get('nvml_sample_clock'), cfg.get('gpu_measurement_profile')
+    if legacy not in (None, 'verified-unix-us'):
+        raise ValueError('unknown NVML sample clock profile')
+    if profile is not None and (profile != CUPTI_PROFILE or legacy is not None):
+        raise ValueError('choose exactly one supported GPU measurement profile')
+    return profile or legacy
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__); p.add_argument('config',type=Path); p.add_argument('--execute-experimental',action='store_true'); a=p.parse_args()
     cfg=json.loads(a.config.read_text(encoding='utf8')); limits=Limits(**cfg['limits']); task=Task(**cfg['task']); uuid=cfg.get('gpu_uuid')
+    try: profile = resolve_gpu_profile(cfg)
+    except ValueError as exc: p.error(str(exc))
     if not a.execute_experimental:
-        print(json.dumps({'mode':'dry-run','task':task.name,'limits':cfg['limits'],'command_executed':False},indent=2)); return
+        result = {'mode':'dry-run','task':task.name,'limits':cfg['limits'],'command_executed':False}
+        if profile is not None: result['gpu_measurement_profile'] = profile
+        print(json.dumps(result,indent=2)); return
     if os.name!='nt': p.error('Live enforcement is Windows-only and has not been validated on Windows yet.')
     if not uuid or not isinstance(uuid,str) or not uuid.startswith('GPU-'): p.error('Set explicit NVIDIA GPU UUID even for CPU-only tasks')
     from telemetry_isolation import IsolatedSensors
+    from telemetry_cupti import PROFILE as CUPTI_PROFILE
+    if profile == CUPTI_PROFILE:
+        try: elevated = is_elevated_windows()
+        except (OSError, RuntimeError) as exc: p.error(f'Cannot establish controller privilege: {exc}')
+        if elevated:
+            p.error('Do not run arbitrary workloads elevated for CUPTI counter access; use a non-elevated controller with preauthorized counters')
     env=os.environ.copy(); env['CUDA_VISIBLE_DEVICES']=uuid if task.vram_peak_mib else '-1'
     # Advisory for cooperative numerical libraries; OS job cap is authoritative.
     env['OMP_NUM_THREADS']=env['MKL_NUM_THREADS']='1'
@@ -318,7 +365,7 @@ def main():
         try:
             data_home = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local')
             directory = data_home / 'LocalModelHost'
-            sensors = IsolatedSensors(uuid, cfg.get('nvml_sample_clock'))
+            sensors = IsolatedSensors(uuid, profile)
             worker_marker = acquire_cleanup_marker(directory, name='telemetry-cleanup.pending')
             try:
                 marker = acquire_cleanup_marker(directory)

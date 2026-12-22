@@ -6,6 +6,7 @@ from types import MappingProxyType
 
 from policy import Evidence, Reading, Quality, Snapshot, HOST_FIELDS, GPU_FIELDS
 from telemetry import HOST_TTL_NS, GPU_TTL_NS
+from telemetry_cupti import SOURCE as CUPTI_SOURCE
 
 VERSION = 1
 MAX_FRAME = 8192
@@ -116,6 +117,10 @@ class EpochMap:
                 # Do not refresh or extend source TTL at IPC receipt.
                 maximum_expiry = (r.query_end_ns + GPU_TTL_NS if name == 'gpu_pct'
                                   else r.query_start_ns + HOST_TTL_NS)
+                if r.source == CUPTI_SOURCE:
+                    if name != 'gpu_pct' or r.sample_id_domain != 'cupti_capture_epoch':
+                        raise ValueError('invalid CUPTI field or identity domain')
+                    maximum_expiry = min(maximum_expiry, r.query_start_ns + GPU_TTL_NS)
                 if r.observed_at_ns is not None:
                     # When the source exposes actual observation time, an
                     # older observation must not inherit a later query's TTL.
