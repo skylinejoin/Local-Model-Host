@@ -1,5 +1,7 @@
 # Local Model Host V0.2
 
+**简体中文** | [English](README.en.md)
+
 面向 Windows + NVIDIA 电脑的单任务资源准入工具。它先检查资源，再尝试启动一条你明确指定、可信且可丢弃的命令；压力过高、遥测失效或运行超时，会尝试回收它创建的进程树。它不接管游戏进程，不是模型服务器，也不是安全沙箱。
 
 **版本状态：以 [GitHub Releases](https://github.com/skylinejoin/Local-Model-Host/releases) 的标签、完整 SHA 和对应验收证据为准。** 实时执行始终需要显式选择，第一次请用配置预演，不要带真实工作负载。
@@ -145,18 +147,20 @@ nvidia-smi -L
 | `simulate.py`、`tests/`、`tools/windows_acceptance/` | 离线策略模拟、自动回归和 Windows 验收夹具 |
 
 
-## Experimental direct CUPTI GPU measurement profile
+## 实验性直连 CUPTI GPU 测量配置
 
-The default GPU telemetry behavior is unchanged and remains fail-closed if NVML freshness cannot be established.
-An explicitly selected alternative profile is **experimental**, not interchangeable with NVML utilization, and its validation does not extend to untested hardware or drivers.
+默认 GPU 遥测行为不变：无法确认 NVML 样本新鲜度时，拒绝放行。
 
-- Currently restricted to the measured GB205 architecture, NVIDIA driver 621.47 and CUPTI library version 13.5.1 (optional official Windows package `nvidia-cuda-cupti==13.5.76`). No vendor binaries are included.
-- In an isolated Python environment, install the optional package only if intentionally evaluating this profile. Set `"gpu_measurement_profile": "experimental-cupti-pm-v1"` in a separate config; remove `nvml_sample_clock` if set.
-- Requires **existing permission** to read NVIDIA hardware performance counters. The launcher does not change driver or OS settings and rejects elevated controller execution for this profile to avoid running arbitrary AI workload commands as administrator. Do not loosen a system security setting merely to run this prototype. See [NVIDIA performance-counter permissions](https://developer.nvidia.com/nvidia-development-tools-solutions-err_nvgpuctrperm-permission-issue-performance-counters).
-- A new single-pass 125ms capture session collects 10ms hardware windows. The initial partial sample is discarded. All complete windows must be contiguous, in the capture interval, finite and non-overflowed; the GPU sample identity is the independent capture sequence. QPC is used only for hardware-window checks. The existing controller monotonic clock separately establishes conservative age and deadline, charging a policy-clock tick against the 400ms TTL. No observation timestamp is invented.
-- The metric is the maximum of GR- and SM-active-cycle percentages over the session, with raw NVML utilization and observed NVML batch peaks as additional busy-only vetoes. It is **not** equivalent to NVML kernel busy percentage and does not prove all engines idle. Original admission/stop thresholds, CPU/RAM/VRAM requirements, final fresh sample gate, runtime deadlines and cleanup mechanisms remain unchanged.
-- Driver/permission/API/session failures latch UNKNOWN for the current worker. Worker replacement cannot inherit the profile's previous qualification. The optional profiling session is exclusive and may conflict with other tooling; no game frame-time guarantee, full hardware coverage, or broad driver compatibility is claimed.
-- Current physical evidence: device-level idle windows, external CUDA and D3D11 copy pulses, a measured 300ms CUDA high-utilization pulse and independent clock-domain validation. Administrator **diagnostic only**, with a fixed harmless placeholder and default resource thresholds, demonstrated real successful creation/exit and complete Worker cleanup while idle, and real refusal at the final GO check during a 300ms CUDA pulse (92.57% reading). A normal-user probe using the **direct** profile on the same machine failed closed on driver permissions; the separate broker profile below can obtain counters without elevating the application. The default one-second supervisor polling can miss a burst between observations; this is not a hard real-time guarantee. A dry run only previews config and does not perform GPU sampling.
+显式选用的替代配置仍为**实验性**，不能与 NVML 利用率互换，其验证结论不适用于未经测试的硬件或驱动。
+
+- 当前限定为已实测的 GB205 架构、NVIDIA 驱动 621.47 和 CUPTI 库版本 13.5.1（可选官方 Windows 包 `nvidia-cuda-cupti==13.5.76`）。不包含厂商二进制文件。
+- 仅在有意评估此配置时，在隔离的 Python 环境中安装可选依赖。单独配置文件中设置 `"gpu_measurement_profile": "experimental-cupti-pm-v1"`，并移除已设置的 `nvml_sample_clock`。
+- 必须**已拥有**读取 NVIDIA 硬件性能计数器的权限。启动器不会修改驱动或操作系统设置，并拒绝使用已提权控制器运行此配置，以避免以管理员身份执行任意 AI 工作负载。不要仅为运行原型而降低系统安全设置。参见 [NVIDIA 性能计数器权限说明](https://developer.nvidia.com/nvidia-development-tools-solutions-err_nvgpuctrperm-permission-issue-performance-counters)。
+- 新建单次 125 ms 采集会话，采集 10 ms 硬件窗口。丢弃初始不完整样本；所有完整窗口必须连续、位于采集区间内、数值有限且无溢出。GPU 样本身份由独立采集序列确定。QPC 只用于硬件窗口检查；控制器原有单调时钟独立建立保守的样本年龄和截止时间，并在 400 ms TTL 中计入一个策略时钟刻度。不虚构观测时间戳。
+- 指标取会话中 GR 和 SM 活跃周期百分比的最大值，并将原始 NVML 利用率和观测到的 NVML 批次峰值仅作为繁忙否决依据。该指标**不等同于** NVML kernel-busy 百分比，也不能证明所有 GPU 引擎空闲。原准入／停止阈值、CPU／RAM／VRAM 要求、最终新鲜样本检查、运行期限及清理机制均不变。
+- 驱动、权限、API 或会话故障会使当前 Worker 锁定为 UNKNOWN。替换 Worker 不继承旧配置的验证资格。可选采集会话是独占的，可能与其他工具冲突；不承诺游戏帧时间、全硬件覆盖或广泛驱动兼容性。
+- 当前物理证据包括设备级空闲窗口、外部 CUDA 与 D3D11 copy 脉冲、实测 300 ms CUDA 高利用率脉冲，以及独立时钟域验证。**仅管理员诊断**使用固定无害占位程序和默认资源阈值，证明空闲时真实创建、退出并完整回收 Worker，以及在 300 ms CUDA 脉冲期间（读数 92.57%）最终 GO 检查真实拒绝放行。同机普通权限的**直连**配置因驱动权限而拒绝放行；下文的独立 broker 配置可获取计数器而不提升应用权限。Supervisor 默认 1 秒轮询可能漏掉两次观测之间的突发，不是硬实时保证。预演只预览配置，不采集 GPU。
+
 ## 隔离管理员采集进程（实验性实时模式）
 
 `gpu_measurement_profile: "experimental-cupti-broker-v1"` 可在保持 NVIDIA 默认计数器限制的情况下使用独立管理员采集。Supervisor、Gate、Job 和用户指定的应用始终由**普通权限**控制器启动；如果控制器自身已提权，CLI 拒绝。不要对不可信 checkout、解释器或依赖授予 UAC 权限。
@@ -173,4 +177,4 @@ An explicitly selected alternative profile is **experimental**, not interchangea
 历史精确源码验收（见 [V0.2 验收记录](docs/v0.2-validation.md)）：正常权限 CLI 在默认阈值下启动已知无害占位程序（应用自身确认非管理员、exit 0、清理标记归零）；300ms 压力最终 GO 读取新鲜 91.83% 而拒绝且回收；故障注入终止本测试普通父进程后，已识别的管理员 broker PID 和两名采集后代均退出。以上是限定设备/驱动的测试，不等同于所有平台验证。
 
 
-发布前最后审查增加了特权边界补强；对应变更的 Windows 原生复验状态见验收记录。只有最终发布 SHA 取得必要物理和 CI 证据才可以解除 HOLD。
+发布前最后审查增加了特权边界补强；历史候选的验收记录不是其他提交的验收证明。正式发行及最终提交的物理机和 CI 证据以 [v0.2.0 发行说明](https://github.com/skylinejoin/Local-Model-Host/releases/tag/v0.2.0) 为准。
