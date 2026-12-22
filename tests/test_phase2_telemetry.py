@@ -55,6 +55,20 @@ class EvidenceTests(unittest.TestCase):
         self.assertIsNone(pressure(s, LIMITS, TASK, starting=True, now_ns=19))
         self.assertIn('STALE', pressure(s, LIMITS, TASK, starting=True, now_ns=20))
 
+    def test_future_observation_never_votes(self):
+        for ident in (1, 2, 3):
+            r = Reading(20, 0, 1, 0, ident, 100, Quality.FRESH,
+                        observed_at_ns=2)
+            self.assertEqual(r.state(10), Quality.UNKNOWN)
+            ready, reason = self.gate.observe(evidence(ident, overrides={'gpu_pct': r}), 10)
+            self.assertFalse(ready)
+            self.assertIn('gpu_pct telemetry UNKNOWN', reason)
+        self.assertEqual(self.gate.streak, 0)
+
+    def test_observation_at_query_return_is_valid(self):
+        r = Reading(20, 0, 1, 0, 1, 100, Quality.FRESH, observed_at_ns=1)
+        self.assertEqual(r.state(10), Quality.FRESH)
+
     def test_cpu_only_with_required_gpu_does_not_skip_unknown(self):
         unknown = Reading(None, 0, 1, 0, None, None, Quality.UNKNOWN)
         s = evidence(overrides=dict(gpu_pct=unknown, vram_free_mib=unknown))
@@ -258,6 +272,25 @@ class SourceTests(unittest.TestCase):
         wall = iter((2_000_000_000, 2_001_000_000, 2_100_000_000))
         mapping = VerifiedUnixSampleClock(lambda: next(ticks), lambda: next(wall))
         self.assertIsNone(mapping(1_990_000,0,0))
-        self.assertEqual(mapping(1_990_000,0,0),985_000_000)
+        self.assertEqual(mapping(1_990_000,999_000_000,1_000_900_000),985_000_000)
         with self.assertRaisesRegex(ValueError, 'shifted'):
-            mapping(1_990_000,0,0)
+            mapping(1_990_000,1_000_900_000,1_001_900_000)
+
+    def test_verified_mapping_does_not_accept_future_sample_after_delayed_mapping(self):
+        ticks = iter((1_000_000_000, 1_000_000_010,
+                      1_020_000_000, 1_020_000_010))
+        wall = iter((2_000_000_000, 2_020_000_000))
+        mapping = VerifiedUnixSampleClock(lambda: next(ticks), lambda: next(wall))
+        self.assertIsNone(mapping(1_990_000, 990_000_000, 999_000_000))
+        with self.assertRaisesRegex(ValueError, 'not proven before query return'):
+            mapping(2_004_000, 999_000_000, 1_000_000_000)
+        self.assertIsNone(mapping.offset)
+
+    def test_verified_mapping_rejects_uncertainty_overlapping_return(self):
+        ticks = iter((1_000_000_000, 1_000_000_010,
+                      1_020_000_000, 1_020_000_010))
+        wall = iter((2_000_000_000, 2_020_000_000))
+        mapping = VerifiedUnixSampleClock(lambda: next(ticks), lambda: next(wall))
+        mapping(1_990_000, 990_000_000, 999_000_000)
+        with self.assertRaisesRegex(ValueError, 'not proven before query return'):
+            mapping(1_999_000, 999_000_000, 1_000_000_000)

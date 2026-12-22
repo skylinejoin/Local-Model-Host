@@ -31,12 +31,12 @@ class VerifiedUnixSampleClock:
         self.clock_ns, self.wall_ns = clock_ns, wall_ns
         self.offset = None
 
-    def __call__(self, stamp_us, _query_begin, _query_end):
+    def __call__(self, stamp_us, query_begin, query_end):
         a = self.clock_ns()
         wall = self.wall_ns()
         b = self.clock_ns()
         # Reject unreliable clock correlation rather than refreshing validity.
-        if b < a or b - a > 2_000_000:
+        if not 0 <= query_begin <= query_end <= a <= b or b - a > 2_000_000:
             self.offset = None
             raise ValueError('cannot bound clock correlation')
         lo, hi = a - wall, b - wall
@@ -49,8 +49,11 @@ class VerifiedUnixSampleClock:
         stamp_ns = stamp_us * 1000
         earliest = stamp_ns + min(lo, previous[0]) - 5_000_000
         latest = stamp_ns + max(hi, previous[1]) + 5_000_000
-        if earliest < 0 or latest > b + 5_000_000:
-            raise ValueError('impossible NVML timestamp')
+        # Prove the entire observation-time interval precedes API return.
+        # A delayed clock correlation cannot make a future sample valid.
+        if earliest < 0 or latest > query_end:
+            self.offset = None
+            raise ValueError('NVML sample time not proven before query return')
         return earliest
 
 

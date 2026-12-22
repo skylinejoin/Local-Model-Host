@@ -37,6 +37,10 @@ class Reading:
             return Quality.UNKNOWN
         if now_ns < self.query_end_ns or self.query_end_ns < self.query_start_ns:
             return Quality.UNKNOWN
+        if self.observed_at_ns is not None and (
+                type(self.observed_at_ns) is not int
+                or not 0 <= self.observed_at_ns <= self.query_end_ns):
+            return Quality.UNKNOWN
         return Quality.FRESH if now_ns < self.expires_at_ns else Quality.STALE
 
 

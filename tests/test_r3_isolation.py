@@ -184,6 +184,35 @@ class R3Tests(unittest.TestCase):
         self.assertEqual(r.sample_id, 1)
         self.assertEqual(r.state(r.expires_at_ns), Quality.STALE)
 
+    def test_wire_rejects_future_observation(self):
+        self.request()
+        src = snapshot(self.c.now)
+        frame = sample_frame(src, identity(self.s.session, 1, 1), self.c.now, self.c.now)
+        frame['readings']['cpu_pct']['observed_at_ns'] = self.c.now + 1
+        self.g.responses.put_nowait(encode(frame))
+        with self.assertRaisesRegex(TelemetryFault, 'observation occurs after query return'):
+            self.s.step(self.stage)
+
+    def test_wire_rejects_expiry_extended_past_observation_ttl(self):
+        self.request()
+        src = snapshot(self.c.now)
+        frame = sample_frame(src, identity(self.s.session, 1, 1), self.c.now, self.c.now)
+        frame['readings']['cpu_pct']['observed_at_ns'] = self.c.now - 1
+        self.g.responses.put_nowait(encode(frame))
+        with self.assertRaisesRegex(TelemetryFault, 'source TTL exceeds original policy'):
+            self.s.step(self.stage)
+
+    def test_wire_preserves_valid_observation_anchored_ttl(self):
+        self.request()
+        src = snapshot(self.c.now)
+        frame = sample_frame(src, identity(self.s.session, 1, 1), self.c.now, self.c.now)
+        r = frame['readings']['cpu_pct']
+        r['observed_at_ns'] = self.c.now - 1
+        r['expires_at_ns'] -= 1
+        self.g.responses.put_nowait(encode(frame))
+        snap = self.s.step(self.stage)
+        self.assertEqual(snap.evidence.readings['cpu_pct'].expires_at_ns, r['expires_at_ns'])
+
     def test_duplicate_and_out_of_order_source(self):
         from policy import Gate
         gate = Gate(Limits(stable_samples=2), Task('t', ['unused']), HOST_FIELDS)

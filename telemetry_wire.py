@@ -106,6 +106,8 @@ class EpochMap:
             if not raw['query_start_ns'] <= raw['query_end_ns'] <= end:
                 raise ValueError('reading time')
             r = Reading(**dict(raw, quality=Quality(raw['quality'])))
+            if r.observed_at_ns is not None and r.observed_at_ns > r.query_end_ns:
+                raise ValueError('observation occurs after query return')
             if r.source == 'nvidia-smi' and r.quality == Quality.FRESH:
                 raise ValueError('diagnostic is not fresh evidence')
             if r.quality == Quality.FRESH:
@@ -114,6 +116,11 @@ class EpochMap:
                 # Do not refresh or extend source TTL at IPC receipt.
                 maximum_expiry = (r.query_end_ns + GPU_TTL_NS if name == 'gpu_pct'
                                   else r.query_start_ns + HOST_TTL_NS)
+                if r.observed_at_ns is not None:
+                    # When the source exposes actual observation time, an
+                    # older observation must not inherit a later query's TTL.
+                    ttl = GPU_TTL_NS if name == 'gpu_pct' else HOST_TTL_NS
+                    maximum_expiry = min(maximum_expiry, r.observed_at_ns + ttl)
                 if r.expires_at_ns > maximum_expiry:
                     raise ValueError('source TTL exceeds original policy')
             local = (ident['generation'], r.source_epoch)
