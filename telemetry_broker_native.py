@@ -18,6 +18,9 @@ from telemetry_wire import MAX_FRAME
 from telemetry_cupti import PROFILE as CUPTI_PROFILE
 
 BROKER_PROFILE='experimental-cupti-broker-v1'
+# The broker watchdog considers 15s without IPC to be idle. Keep a 5s
+# scheduling/query margin; never extend the watchdog or alter sample TTLs.
+BROKER_MAX_POLL_SECONDS=10
 START_NS=30_000_000_000
 STILL_ACTIVE=259
 

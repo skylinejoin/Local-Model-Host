@@ -12,7 +12,7 @@
 | --- | --- |
 | CPU 与提交内存 | Windows Job Object 限制受管进程树的 CPU 速率和提交内存。提交内存不是 RSS，也不是整机物理 RAM 硬限额。 |
 | NVIDIA GPU 与显存 | 按 GPU UUID 观察已选配的设备级 GPU 指标和可用显存；CUPTI 测量不等同 NVML 整卡 kernel-busy 指标。仅可信、去重且未过期的样本才参与准入；它不限制某个进程的 GPU 算力、显存或内存带宽。 |
-| 准入与回收 | 启动前需要连续健康样本及最后复检；Gate 开始运行前核对 Job 归属。超时或状态不明时不会盲目重发授权。 |
+| 准入与回收 | 启动前需要连续健康样本及最后复检；Supervisor 在发送 GO 前核对 Gate 的 Job 归属，Gate 校验授权期限。超时或状态不明时不会盲目重发授权。 |
 | 平台范围 | Linux 可预演、跑单测和模拟，不提供原生 Job 限制；没有 AMD/Intel GPU 实时支持。 |
 | 不包含 | 驻留模型、多任务队列、ComfyUI/TTS/LLM 专用适配器、自动识别游戏、帧时间闭环、无损抢占和任务续跑。 |
 
@@ -47,7 +47,7 @@ git rev-parse HEAD
 
 1. 把示例复制为本机配置，保持原件不变。不提交本机的命令、路径和设备信息。
 2. 用 NVIDIA 驱动带的 `nvidia-smi -L` 查设备 UUID，填写 `gpu_uuid`。这只确认设备身份，不证明样本新鲜。
-3. 将 `task.command` 写成参数数组：第一个元素建议为可信解释器或程序的绝对路径，后面逐个写参数；不要拼成一条 Shell 字符串。只用短时、可丢弃的命令。
+3. 将 `task.command` 写成参数数组：第一个元素建议为可信解释器或程序的绝对路径，后面逐个写参数，任何参数均不得含 NUL（空字符）；不要拼成一条 Shell 字符串。只用短时、可丢弃的命令。
 4. 只有在同一设备、驱动及 API 的样本时效、身份和许可都经过验证后，才启用对应实时采集 profile。已验证 RTX 5070 Ti Laptop / 621.47 的独立 CUPTI broker 路径见下文；历史 NVML 时钟 profile `verified-unix-us` 不应在该环境启用。普通 `nvidia-smi` 数值只是诊断，换 UUID 不会让未知样本变成可信。 时钟关联出现矛盾后，该 Worker 的时钟 profile 永久撤销；异常重启 Worker 也不继承旧资格。重新运行前必须重新验证来源，不可仅依靠预热恢复资格。**即使任务纯 CPU，当前 live 也要求可信 GPU 遥测。**
 5. 先再做一次无选项预演。实际执行入口是 `python run.py config.local.json --execute-experimental`。没有可信源就保留预演模式，不放宽阈值或强行启用时钟 profile。
 
@@ -61,7 +61,7 @@ git rev-parse HEAD
 | `limits.vram_reserve_mib` / `task.vram_peak_mib` | 3072 / 0 | NVIDIA 设备保留显存 / 任务人工估计峰值；只用于准入，不是显存限制。 |
 | `limits.cpu_start_pct` / `cpu_stop_pct` | 60 / 85 | CPU 进入 / 停止阈值。 |
 | `limits.gpu_start_pct` / `gpu_stop_pct` | 45 / 85 | NVIDIA 整卡进入 / 停止阈值。 |
-| `limits.stable_samples` / `poll_seconds` | 3 / 1 s | 连续新样本数 / 轮询间隔；重复样本不增加计数，轮询不等于源刷新。 |
+| `limits.stable_samples` / `poll_seconds` | 3 / 1 s | 连续新样本数 / 轮询间隔；重复样本不增加计数，轮询不等于源刷新。broker 配置仅接受 0.25–10 秒，默认值不变，超出范围会在预演和实际执行前报错。 |
 
 默认准入等待 60 秒、运行最多 300 秒。它们是预算，不是硬实时承诺。默认值是保守示例，不是经过游戏实测的最优设置；短 GPU 峰值可能落在采样间隙。
 
@@ -114,7 +114,7 @@ nvidia-smi -L
 
 1. **预览**：读取并校验 JSON，默认不启动任务、不探测 NVML。只有显式传入 `--execute-experimental` 才进入 Windows 实时路径。
 2. **等待准入**：连续获得符合条件的新样本；每次读到同一源样本不会增加计数。物理内存与系统提交空间各要留出预留加上 Job 的内存额度；可用显存要留出预留加任务预估值。利用率达到启动阈值就不予准入。
-3. **启动**：候选任务置于专用 Windows Job；Gate 在释放授权前核对期限和进程归属。启动回执丢失不等于子进程没创建，不重新执行同一个任务。
+3. **启动**：候选 Gate 置于专用 Windows Job；Supervisor 在发送 GO 前核对 Gate 的 Job 归属，Gate 在创建应用前校验 GO 和期限。启动回执丢失不等于子进程没创建，不重新执行同一个任务。
 4. **运行**：独立 Worker 查询遥测，控制器不在主线程同步调用 NVML。达到停止阈值、可用资源跌破预留、必要遥测失效或超过时间预算，会触发 Job 回收。控制器没有保存应用内部状态，不会自动恢复。
 5. **退出**：确认其负责的应用进程树和遥测 Worker 的清理。如果无法确认，会保留相应标记阻止下一次 live；原生 I/O 未确认结束时，控制器可能继续保留对象。不要手动清除标记或随意结束其他进程。
 
@@ -174,7 +174,15 @@ nvidia-smi -L
 
 已提供独立示例 `config.cupti.example.json` 和可选依赖清单 `requirements-cupti.txt`。在普通权限的可信 venv 中可使用 `python -m pip install -r requirements.txt -r requirements-cupti.txt`（仅 Windows），将 `config.cupti.example.json` 复制为已忽略的 `config.cupti.local.json` 并替换 UUID，再执行 `python run.py config.cupti.local.json` 预览或 `python run.py config.cupti.local.json --execute-experimental` 明确运行。UAC 只授权只读 broker，不授权配置中的应用命令。
 
-历史精确源码验收（见 [V0.2 验收记录](docs/v0.2-validation.md)）：正常权限 CLI 在默认阈值下启动已知无害占位程序（应用自身确认非管理员、exit 0、清理标记归零）；300ms 压力最终 GO 读取新鲜 91.83% 而拒绝且回收；故障注入终止本测试普通父进程后，已识别的管理员 broker PID 和两名采集后代均退出。以上是限定设备/驱动的测试，不等同于所有平台验证。
+历史候选精确源码验收（见 [V0.2 历史候选验收归档](docs/v0.2-validation.md)）：正常权限 CLI 在默认阈值下启动已知无害占位程序（应用自身确认非管理员、exit 0、清理标记归零）；300ms 压力最终 GO 读取新鲜 91.83% 而拒绝且回收；故障注入终止本测试普通父进程后，已识别的管理员 broker PID 和两名采集后代均退出。以上是限定设备/驱动的测试，不等同于所有平台验证。
 
 
 发布前最后审查增加了特权边界补强；历史候选的验收记录不是其他提交的验收证明。正式发行及最终提交的物理机和 CI 证据以 [v0.2.0 发行说明](https://github.com/skylinejoin/Local-Model-Host/releases/tag/v0.2.0) 为准。
+
+### 配置验证补强的验收范围（2026-12-22）
+
+本次仅补强配置入口：broker 模式的轮询间隔上限为 10 秒，默认仍为 1 秒；含 NUL 字符的命令参数在接触 Job、清理标记或遥测前被拒绝。原资源阈值、样本有效期、准入和回收机制不变。
+
+- Linux（Python 3.12.16）：217 项单元测试，216 通过，1 项 Windows 原生测试跳过。
+- 原生 Windows（Python 3.11.16）：217 项单元测试，215 通过，2 项非 Windows/POSIX 专属测试跳过；普通和 broker 配置预演均未执行应用命令；无害生命周期夹具 5/5，原生 R1 Job 归属与回收夹具 5/5。
+- 以上结果对应 [配置补强验收记录](docs/v0.2-validation.md#configuration-validation-follow-up) 所列测试树；后续仅补本文档。未重新运行 GPU/CUPTI、真实 broker/UAC、CPU 或 GPU 压力、真实 AI 或游戏测试。历史 R6 实机结果只用于其原验收版本，详见 [v0.2.0 发布记录](https://github.com/skylinejoin/Local-Model-Host/releases/tag/v0.2.0)，不自动成为新代码的硬件验收证据。

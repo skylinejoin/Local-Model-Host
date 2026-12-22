@@ -97,6 +97,7 @@ class Task:
     vram_peak_mib: int = 0
     def __post_init__(self):
         if not isinstance(self.command,list) or not self.command or not all(isinstance(x,str) and x for x in self.command): raise ValueError('command must be an argv array')
+        if any('\0' in arg for arg in self.command): raise ValueError('command arguments must not contain NUL')
         if type(self.vram_peak_mib) is not int or self.vram_peak_mib < 0: raise ValueError('vram_peak_mib')
 
 def valid(n, maximum=None):

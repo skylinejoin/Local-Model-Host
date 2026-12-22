@@ -12,7 +12,7 @@ A single-task resource admission tool for Windows + NVIDIA computers. It checks 
 | --- | --- |
 | CPU and committed memory | A Windows Job Object limits the CPU rate and committed memory of the managed process tree. Committed memory is not RSS or a hard limit on the host's physical RAM. |
 | NVIDIA GPU and VRAM | Observes the configured device-level GPU metric and available VRAM by GPU UUID. CUPTI measurement is not the same as NVML whole-card kernel-busy utilization. Only trusted, unique, unexpired samples participate in admission; it does not limit a process's GPU compute, VRAM or memory bandwidth. |
-| Admission and cleanup | Requires consecutive healthy samples and a final recheck before launch; Gate checks Job ownership before the application starts running. It does not blindly resend authorization after timeouts or unknown states. |
+| Admission and cleanup | Requires consecutive healthy samples and a final recheck before launch; Before sending GO, the Supervisor verifies Gate Job membership; Gate verifies the authorization deadline. It does not blindly resend authorization after timeouts or unknown states. |
 | Platform scope | Linux supports dry runs, unit tests and simulation, not native Job limits. No live AMD/Intel GPU support. |
 | Not included | Resident models, multi-task queues, dedicated ComfyUI/TTS/LLM adapters, automatic game detection, frame-time feedback loops, lossless preemption or task resumption. |
 
@@ -47,7 +47,7 @@ git rev-parse HEAD
 
 1. Copy the example to a local configuration and preserve the original. Do not commit local commands, paths or device information.
 2. Find the device UUID using the NVIDIA driver's `nvidia-smi -L` and fill in `gpu_uuid`. This identifies the device; it does not prove sample freshness.
-3. Specify `task.command` as an argument array: preferably the absolute path to a trusted interpreter or executable, followed by individual arguments. Do not concatenate a shell string. Use only short, disposable commands.
+3. Specify `task.command` as an argument array: preferably the absolute path to a trusted interpreter or executable, followed by individual arguments. No argument may contain a NUL character. Do not concatenate a shell string. Use only short, disposable commands.
 4. Enable a live collection profile only after validating freshness, identity and permissions for that device, driver and API. The qualified separate CUPTI broker path on RTX 5070 Ti Laptop / 621.47 is described below. Do not enable the historical NVML clock profile `verified-unix-us` in that environment. Ordinary `nvidia-smi` numbers are diagnostic only; changing a UUID does not make an unknown sample trusted. If clock correlation becomes inconsistent, that Worker's clock profile is permanently revoked; a restarted Worker does not inherit the old qualification. Revalidate the source before running again instead of relying on warm-up. **Even CPU-only tasks currently require trustworthy GPU telemetry in live mode.**
 5. Perform another dry run without options. The live entry point is `python run.py config.local.json --execute-experimental`. If no trustworthy source is available, stay in dry-run mode; do not relax thresholds or force a clock profile.
 
@@ -61,7 +61,7 @@ git rev-parse HEAD
 | `limits.vram_reserve_mib` / `task.vram_peak_mib` | 3072 / 0 | Reserved NVIDIA-device VRAM / manually estimated task peak; used for admission, not a VRAM limit. |
 | `limits.cpu_start_pct` / `cpu_stop_pct` | 60 / 85 | CPU admission / stop thresholds. |
 | `limits.gpu_start_pct` / `gpu_stop_pct` | 45 / 85 | NVIDIA whole-card admission / stop thresholds. |
-| `limits.stable_samples` / `poll_seconds` | 3 / 1 s | Consecutive new samples / polling interval; repeated samples do not increase the count, and polling is not source refresh. |
+| `limits.stable_samples` / `poll_seconds` | 3 / 1 s | Consecutive new samples / polling interval; repeated samples do not increase the count, and polling is not source refresh. The broker profile accepts 0.25–10 seconds only; the default is unchanged, and both dry-run and live configuration reject values outside the range. |
 
 Default admission wait: 60 seconds; maximum runtime: 300 seconds. These are time budgets, not hard real-time promises. Default values are conservative examples, not game-tested optimum settings. Short GPU peaks may fall between samples.
 
@@ -114,7 +114,7 @@ Replace the example task with a harmless short command, such as the following `t
 
 1. **Preview**: read and validate JSON; default mode neither starts the task nor probes NVML. Only explicitly passing `--execute-experimental` enters the live Windows path.
 2. **Admission wait**: collect consecutive qualifying new samples; repeated samples from one source do not increase the count. Physical memory and system commit must each retain their reserve plus the Job memory allowance; available VRAM must retain the reserve plus estimated task VRAM. Utilization reaching a start threshold prevents admission.
-3. **Launch**: place the candidate task in a dedicated Windows Job. Gate verifies the deadline and process ownership before releasing authorization. A lost launch acknowledgment does not mean no child was created; do not execute the same task again.
+3. **Launch**: place the candidate Gate in a dedicated Windows Job. The Supervisor verifies Gate Job membership before sending GO, and Gate checks GO and its deadline before creating the application. A lost launch acknowledgment does not mean no child was created; do not execute the same task again.
 4. **Run**: an independent Worker queries telemetry; the controller does not call NVML synchronously on the main thread. Reaching a stop threshold, falling below a required reserve, telemetry failure or exhausted runtime budget triggers Job cleanup. Application internal state is not saved, and tasks do not resume automatically.
 5. **Exit**: verify cleanup of the owned application tree and telemetry Worker. If unconfirmed, retain the relevant markers to prevent another live run; the controller may retain objects while native I/O termination remains unconfirmed. Do not manually clear markers or terminate unrelated processes.
 
@@ -171,6 +171,14 @@ An explicitly selected alternative profile is **experimental**, not interchangea
 
 A separate example `config.cupti.example.json` and optional dependencies file `requirements-cupti.txt` are provided. In a trusted ordinary-privilege venv, use `python -m pip install -r requirements.txt -r requirements-cupti.txt` (Windows only), copy `config.cupti.example.json` to the ignored `config.cupti.local.json` and replace the UUID. Then run `python run.py config.cupti.local.json` to preview or `python run.py config.cupti.local.json --execute-experimental` to explicitly execute. UAC authorizes only the read-only broker, not the configured application command.
 
-Historical exact-source acceptance (see [V0.2 verification record](docs/v0.2-validation.md)): the ordinary-privilege CLI started a known harmless placeholder at default thresholds (application confirmed non-admin token, exit 0 and no remaining cleanup markers); a 300 ms pressure test reached a fresh final-GO reading of 91.83%, refused admission and cleaned up; terminating the ordinary test parent in a fault-injection case caused the identified administrator broker PID and both collection descendants to exit. Evidence is limited to the tested device and driver, not all platforms.
+Historical candidate exact-source acceptance (see [V0.2 historical candidate verification archive](docs/v0.2-validation.md)): the ordinary-privilege CLI started a known harmless placeholder at default thresholds (application confirmed non-admin token, exit 0 and no remaining cleanup markers); a 300 ms pressure test reached a fresh final-GO reading of 91.83%, refused admission and cleaned up; terminating the ordinary test parent in a fault-injection case caused the identified administrator broker PID and both collection descendants to exit. Evidence is limited to the tested device and driver, not all platforms.
 
 Final pre-release review strengthened privilege boundaries. Historical candidate verification does not qualify other commits. For the formal release and its exact physical and CI evidence, refer to the [v0.2.0 release notes](https://github.com/skylinejoin/Local-Model-Host/releases/tag/v0.2.0).
+
+### Configuration-hardening verification scope (2026-12-22)
+
+This follow-up only strengthens configuration validation: the broker profile caps polling at 10 seconds without changing the 1-second default; arguments containing NUL are rejected before interacting with a Job, cleanup marker, or telemetry. Resource thresholds, sample lifetimes, admission and cleanup mechanisms remain unchanged.
+
+- Linux (Python 3.12.16): 217 unit tests, 216 passed, one Windows-native test skipped.
+- Native Windows (Python 3.11.16): 217 unit tests, 215 passed, two non-Windows/POSIX-specific tests skipped; neither the ordinary nor the broker configuration dry-run ran an application command. Harmless lifecycle fixtures passed 5/5 and native R1 Job-membership and cleanup fixtures passed 5/5.
+- These results apply to the tested tree identified in the [configuration-hardening verification record](docs/v0.2-validation.md#configuration-validation-follow-up); subsequent changes were documentation only. No GPU/CUPTI, real broker/UAC, CPU or GPU pressure, real AI workloads or games were retested. Historical R6 physical-hardware evidence remains scoped to its original verified versions; see the [v0.2.0 release record](https://github.com/skylinejoin/Local-Model-Host/releases/tag/v0.2.0). It does not automatically establish physical-hardware qualification for new code.

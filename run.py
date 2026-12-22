@@ -332,16 +332,25 @@ def resolve_gpu_profile(cfg):
     return profile or legacy
 
 
+def validate_profile_limits(profile, limits):
+    from telemetry_broker_native import BROKER_PROFILE, BROKER_MAX_POLL_SECONDS
+    if profile == BROKER_PROFILE and limits.poll_seconds > BROKER_MAX_POLL_SECONDS:
+        raise ValueError(f'poll_seconds must be <= {BROKER_MAX_POLL_SECONDS} for {BROKER_PROFILE}')
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__); p.add_argument('config',type=Path); p.add_argument('--execute-experimental',action='store_true'); a=p.parse_args()
-    cfg=json.loads(a.config.read_text(encoding='utf8')); limits=Limits(**cfg['limits']); task=Task(**cfg['task']); uuid=cfg.get('gpu_uuid')
-    try: profile = resolve_gpu_profile(cfg)
+    cfg=json.loads(a.config.read_text(encoding='utf8')); uuid=cfg.get('gpu_uuid')
+    try:
+        limits=Limits(**cfg['limits']); task=Task(**cfg['task'])
+        profile = resolve_gpu_profile(cfg)
+        validate_profile_limits(profile, limits)
     except ValueError as exc: p.error(str(exc))
     if not a.execute_experimental:
         result = {'mode':'dry-run','task':task.name,'limits':cfg['limits'],'command_executed':False}
         if profile is not None: result['gpu_measurement_profile'] = profile
         print(json.dumps(result,indent=2)); return
-    if os.name!='nt': p.error('Live enforcement is Windows-only and has not been validated on Windows yet.')
+    if os.name!='nt': p.error('Live enforcement is Windows-only; use dry-run or simulation on other platforms.')
     if not uuid or not isinstance(uuid,str) or not uuid.startswith('GPU-'): p.error('Set explicit NVIDIA GPU UUID even for CPU-only tasks')
     from telemetry_isolation import IsolatedSensors
     from telemetry_cupti import PROFILE as CUPTI_PROFILE
