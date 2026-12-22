@@ -1,10 +1,10 @@
-# Local Model Host V0.2
+# Local Model Host v0.2.1
 
 [简体中文](README.md) | **English**
 
 A single-task resource admission tool for Windows + NVIDIA computers. It checks resources before attempting to start an explicitly specified, trusted and disposable command; under excessive pressure, telemetry failure or timeout, it attempts to reclaim the process tree it created. It does not take control of games, act as a model server, or provide a security sandbox.
 
-**Release status: refer to the tags, full commit SHAs and corresponding acceptance evidence in [GitHub Releases](https://github.com/skylinejoin/Local-Model-Host/releases).** Live execution is always opt-in. Start with a configuration dry run, not a real workload.
+**Current source release: [v0.2.1](https://github.com/skylinejoin/Local-Model-Host/releases/tag/v0.2.1).** Refer to the exact tagged commit and matching verification evidence. Live execution is always opt-in. Start with a configuration dry run, not a real workload.
 
 ## Features and limitations
 
@@ -175,10 +175,11 @@ Historical candidate exact-source acceptance (see [V0.2 historical candidate ver
 
 Final pre-release review strengthened privilege boundaries. Historical candidate verification does not qualify other commits. For the formal release and its exact physical and CI evidence, refer to the [v0.2.0 release notes](https://github.com/skylinejoin/Local-Model-Host/releases/tag/v0.2.0).
 
-### Configuration-hardening verification scope (2026-12-22)
+### v0.2.1 configuration-hardening verification scope (2026-12-22)
 
-This follow-up only strengthens configuration validation: the broker profile caps polling at 10 seconds without changing the 1-second default; arguments containing NUL are rejected before interacting with a Job, cleanup marker, or telemetry. Resource thresholds, sample lifetimes, admission and cleanup mechanisms remain unchanged.
+This follow-up only strengthens configuration validation: the broker profile limits polling to 0.25–10 seconds without changing the 1-second default; arguments containing NUL are rejected before interacting with a Job, cleanup marker, or telemetry. Resource thresholds, sample lifetimes, admission and cleanup mechanisms remain unchanged.
 
 - Linux (Python 3.12.16): 217 unit tests, 216 passed, one Windows-native test skipped.
 - Native Windows (Python 3.11.16): 217 unit tests, 215 passed, two non-Windows/POSIX-specific tests skipped; neither the ordinary nor the broker configuration dry-run ran an application command. Harmless lifecycle fixtures passed 5/5 and native R1 Job-membership and cleanup fixtures passed 5/5.
+- All four [v0.2.1 hosted CI jobs](https://github.com/skylinejoin/Local-Model-Host/actions/runs/51061853308) passed.
 - These results apply to the tested tree identified in the [configuration-hardening verification record](docs/v0.2-validation.md#configuration-validation-follow-up); subsequent changes were documentation only. No GPU/CUPTI, real broker/UAC, CPU or GPU pressure, real AI workloads or games were retested. Historical R6 physical-hardware evidence remains scoped to its original verified versions; see the [v0.2.0 release record](https://github.com/skylinejoin/Local-Model-Host/releases/tag/v0.2.0). It does not automatically establish physical-hardware qualification for new code.

@@ -1,10 +1,10 @@
-# Local Model Host V0.2
+# Local Model Host v0.2.1
 
 **简体中文** | [English](README.en.md)
 
 面向 Windows + NVIDIA 电脑的单任务资源准入工具。它先检查资源，再尝试启动一条你明确指定、可信且可丢弃的命令；压力过高、遥测失效或运行超时，会尝试回收它创建的进程树。它不接管游戏进程，不是模型服务器，也不是安全沙箱。
 
-**版本状态：以 [GitHub Releases](https://github.com/skylinejoin/Local-Model-Host/releases) 的标签、完整 SHA 和对应验收证据为准。** 实时执行始终需要显式选择，第一次请用配置预演，不要带真实工作负载。
+**当前源码发行：[v0.2.1](https://github.com/skylinejoin/Local-Model-Host/releases/tag/v0.2.1)。** 验收以对应标签、完整 SHA 和测试证据为准。 实时执行始终需要显式选择，第一次请用配置预演，不要带真实工作负载。
 
 ## 功能与限制
 
@@ -179,10 +179,11 @@ nvidia-smi -L
 
 发布前最后审查增加了特权边界补强；历史候选的验收记录不是其他提交的验收证明。正式发行及最终提交的物理机和 CI 证据以 [v0.2.0 发行说明](https://github.com/skylinejoin/Local-Model-Host/releases/tag/v0.2.0) 为准。
 
-### 配置验证补强的验收范围（2026-12-22）
+### v0.2.1 配置验证补强的验收范围（2026-12-22）
 
-本次仅补强配置入口：broker 模式的轮询间隔上限为 10 秒，默认仍为 1 秒；含 NUL 字符的命令参数在接触 Job、清理标记或遥测前被拒绝。原资源阈值、样本有效期、准入和回收机制不变。
+本次仅补强配置入口：broker 模式的轮询间隔限制为 0.25–10 秒，默认仍为 1 秒；含 NUL 字符的命令参数在接触 Job、清理标记或遥测前被拒绝。原资源阈值、样本有效期、准入和回收机制不变。
 
 - Linux（Python 3.12.16）：217 项单元测试，216 通过，1 项 Windows 原生测试跳过。
 - 原生 Windows（Python 3.11.16）：217 项单元测试，215 通过，2 项非 Windows/POSIX 专属测试跳过；普通和 broker 配置预演均未执行应用命令；无害生命周期夹具 5/5，原生 R1 Job 归属与回收夹具 5/5。
+- [v0.2.1 托管 CI](https://github.com/skylinejoin/Local-Model-Host/actions/runs/51061853308) 四组均已通过。
 - 以上结果对应 [配置补强验收记录](docs/v0.2-validation.md#configuration-validation-follow-up) 所列测试树；后续仅补本文档。未重新运行 GPU/CUPTI、真实 broker/UAC、CPU 或 GPU 压力、真实 AI 或游戏测试。历史 R6 实机结果只用于其原验收版本，详见 [v0.2.0 发布记录](https://github.com/skylinejoin/Local-Model-Host/releases/tag/v0.2.0)，不自动成为新代码的硬件验收证据。
