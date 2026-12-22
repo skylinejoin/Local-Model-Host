@@ -140,6 +140,9 @@ class IsolatedSensors:
                 (self.generation.done.is_set() and not self.generation.clean)):
             return False
         self.generation.stop.set()
+        # A replacement Worker cannot inherit a clock qualification after
+        # transport failure: an undelivered contradiction may have occurred.
+        self.profile = None
         self.retry_at = self.clock_ns() + BACKOFF_NS
         return True
 

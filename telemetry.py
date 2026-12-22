@@ -30,30 +30,37 @@ class VerifiedUnixSampleClock:
     def __init__(self, clock_ns, wall_ns=time.time_ns):
         self.clock_ns, self.wall_ns = clock_ns, wall_ns
         self.offset = None
+        self.revoked = False
+
+    def _revoke(self, reason):
+        self.revoked = True
+        self.offset = None
+        raise ValueError(reason)
 
     def __call__(self, stamp_us, query_begin, query_end):
+        # A contradiction invalidates the opt-in qualification, not just one
+        # reading. Normal warmup cannot independently re-qualify this clock.
+        if self.revoked:
+            return None
         a = self.clock_ns()
         wall = self.wall_ns()
         b = self.clock_ns()
         # Reject unreliable clock correlation rather than refreshing validity.
         if not 0 <= query_begin <= query_end <= a <= b or b - a > 2_000_000:
-            self.offset = None
-            raise ValueError('cannot bound clock correlation')
+            self._revoke('cannot bound clock correlation')
         lo, hi = a - wall, b - wall
         previous, self.offset = self.offset, (lo, hi)
         if previous is None:
             return None
         if lo > previous[1] + 5_000_000 or hi < previous[0] - 5_000_000:
-            self.offset = None
-            raise ValueError('wall/monotonic clock correlation shifted')
+            self._revoke('wall/monotonic clock correlation shifted')
         stamp_ns = stamp_us * 1000
         earliest = stamp_ns + min(lo, previous[0]) - 5_000_000
         latest = stamp_ns + max(hi, previous[1]) + 5_000_000
         # Prove the entire observation-time interval precedes API return.
         # A delayed clock correlation cannot make a future sample valid.
         if earliest < 0 or latest > query_end:
-            self.offset = None
-            raise ValueError('NVML sample time not proven before query return')
+            self._revoke('NVML sample time not proven before query return')
         return earliest
 
 
@@ -109,8 +116,11 @@ class NvmlSource:
                                         lower + GPU_TTL_NS, Quality.FRESH, source='NVML',
                                         sample_id_domain='nvml_cpu_us')
                 else:
+                    revoked = isinstance(self.verified_sample_clock, VerifiedUnixSampleClock) and self.verified_sample_clock.revoked
+                    detail = ('NVML sample clock profile revoked' if revoked else
+                              'NVML sample clock is not validated')
                     self.last = Reading(value, mem_end, end, self.epoch, self.cursor, None,
-                                        Quality.UNKNOWN, detail='NVML sample clock is not validated',
+                                        Quality.UNKNOWN, detail=detail,
                                         source='NVML', sample_id_domain='nvml_cpu_us')
             return free, t0, mem_end, self.last, peak
         except (self.api.NVMLError, OSError, ValueError, AttributeError, TypeError) as error:

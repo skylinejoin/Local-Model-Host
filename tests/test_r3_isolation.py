@@ -136,6 +136,24 @@ class R3Tests(unittest.TestCase):
         self.assertFalse(self.s.recover())
         self.assertEqual(self.s.number, 1)
 
+    def test_worker_recovery_does_not_inherit_clock_profile(self):
+        profiles = []
+        def factory(session, number, gpu, profile, native_factory):
+            profiles.append(profile)
+            return FakeGeneration(session, number, gpu, profile, native_factory)
+        self.s = IsolatedSensors('GPU-fixture', 'verified-unix-us', clock_ns=self.c,
+                                 generation_factory=factory, query_ns=100, start_ns=1000)
+        self.request()
+        self.g.fault = 'crash'
+        with self.assertRaises(TelemetryFault):
+            self.s.step(self.stage)
+        self.assertTrue(self.s.recover())
+        self.g.clean = True
+        self.g.done.set()
+        self.c.now += NS
+        self.request()
+        self.assertEqual(profiles, ['verified-unix-us', None])
+
     def test_verified_restart_maps_epoch_and_rejects_old_reply(self):
         self.request()
         self.reply()

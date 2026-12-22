@@ -285,6 +285,30 @@ class SourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not proven before query return'):
             mapping(2_004_000, 999_000_000, 1_000_000_000)
         self.assertIsNone(mapping.offset)
+        self.assertTrue(mapping.revoked)
+        # Clock iterators are exhausted. Revocation must not even try to map.
+        self.assertIsNone(mapping(1_990_000, 999_000_000, 1_000_000_000))
+
+    def test_nvml_revoked_mapping_stays_unknown_after_source_reset(self):
+        ticks = [1_000_000_000]
+        mapping = VerifiedUnixSampleClock(lambda: ticks[0], lambda: ticks[0] + 1_000_000_000)
+        api = FakeNvml(batch((1_980_000, 5)), batch((1_985_000, 5)),
+                       batch((2_010_000, 5)), batch((1_990_000, 5)),
+                       batch((1_995_000, 5)), batch((2_000_000, 5)))
+        source = NvmlSource(api, 'GPU-fake', verified_sample_clock=mapping)
+        self.assertEqual(source.sample(lambda: ticks[0])[3].quality, Quality.WARMUP)
+        self.assertEqual(source.sample(lambda: ticks[0])[3].quality, Quality.UNKNOWN)
+        ticks[0] += 1_000_000
+        self.assertEqual(source.sample(lambda: ticks[0])[3].quality, Quality.ERROR)
+        self.assertTrue(mapping.revoked)
+        self.assertEqual(source.sample(lambda: ticks[0])[3].quality, Quality.WARMUP)
+        for _ in range(2):
+            r = source.sample(lambda: ticks[0])[3]
+            self.assertEqual(r.quality, Quality.UNKNOWN)
+            self.assertIsNone(r.expires_at_ns)
+            self.assertIn('profile revoked', r.detail)
+        source.reset()
+        self.assertTrue(mapping.revoked)
 
     def test_verified_mapping_rejects_uncertainty_overlapping_return(self):
         ticks = iter((1_000_000_000, 1_000_000_010,

@@ -46,7 +46,7 @@ git rev-parse HEAD
 1. 把示例复制为本机配置，保持原件不变。不提交本机的命令、路径和设备信息。
 2. 用 NVIDIA 驱动带的 `nvidia-smi -L` 查设备 UUID，填写 `gpu_uuid`。这只确认设备身份，不证明样本新鲜。
 3. 将 `task.command` 写成参数数组：第一个元素建议为可信解释器或程序的绝对路径，后面逐个写参数；不要拼成一条 Shell 字符串。只用短时、可丢弃的命令。
-4. 只有在同一设备、驱动及 API 的样本时间戳、时钟关联和身份都拿到原生证据后，才给本机配置启用相应时钟 profile（当前实验值 `verified-unix-us`）。普通 `nvidia-smi` 数值只是诊断，换 UUID 不会让未知样本变成可信。**即使任务纯 CPU，当前 live 也要求可信 GPU 遥测。**
+4. 只有在同一设备、驱动及 API 的样本时间戳、时钟关联和身份都拿到原生证据后，才给本机配置启用相应时钟 profile（当前实验值 `verified-unix-us`）。普通 `nvidia-smi` 数值只是诊断，换 UUID 不会让未知样本变成可信。 时钟关联出现矛盾后，该 Worker 的时钟 profile 永久撤销；异常重启 Worker 也不继承旧资格。重新运行前必须重新验证来源，不可仅依靠预热恢复资格。**即使任务纯 CPU，当前 live 也要求可信 GPU 遥测。**
 5. 先再做一次无选项预演。实际执行入口是 `python run.py config.local.json --execute-experimental`。没有可信源就保留预演模式，不放宽阈值或强行启用时钟 profile。
 
 ### 配置字段与默认值
