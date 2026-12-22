@@ -1,0 +1,25 @@
+{
+  "gpu_uuid": "GPU-REPLACE-WITH-YOUR-UUID",
+  "limits": {
+    "cpu_cap_pct": 15,
+    "memory_cap_mib": 2048,
+    "ram_reserve_mib": 4096,
+    "commit_reserve_mib": 4096,
+    "vram_reserve_mib": 3072,
+    "cpu_start_pct": 60,
+    "cpu_stop_pct": 85,
+    "gpu_start_pct": 45,
+    "gpu_stop_pct": 85,
+    "stable_samples": 3,
+    "poll_seconds": 1
+  },
+  "task": {
+    "name": "synthetic CPU demo",
+    "command": [
+      "python",
+      "demo.py"
+    ],
+    "vram_peak_mib": 0
+  },
+  "gpu_measurement_profile": "experimental-cupti-broker-v1"
+}

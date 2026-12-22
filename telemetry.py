@@ -267,8 +267,7 @@ class Sensors:
             return Reading(None, t0, self.clock_ns(), 0, None, None,
                            Quality.UNKNOWN, detail=self.cupti_fault, source=CUPTI_SOURCE)
 
-    def sample(self):
-        self.serial += 1
+    def _host_readings(self):
         cpu = self._cpu()
         t0 = self.clock_ns()
         memory = Memory()
@@ -285,8 +284,11 @@ class Sensors:
                            Quality.FRESH if ok else Quality.ERROR,
                            detail='' if ok else 'GlobalMemoryStatusEx failed', source='GlobalMemoryStatusEx')
 
-        readings = dict(cpu_pct=cpu, ram_free_mib=mem(memory.avail_phys),
-                        commit_free_mib=mem(memory.avail_page))
+        return dict(cpu_pct=cpu, ram_free_mib=mem(memory.avail_phys),
+                    commit_free_mib=mem(memory.avail_page))
+
+    def _gpu_readings(self):
+        readings = {}
         peak = None
         if self.uuid:
             if self.nvml is not None:
@@ -296,14 +298,40 @@ class Sensors:
                     if self.cupti_profile:
                         utilization = self._cupti_reading(peak)
                         peak = utilization.value
+                        # Capture takes ~125ms. Query VRAM afresh after the
+                        # GPU session; never refresh the prior value's TTL.
+                        a = self.clock_ns()
+                        try:
+                            free = self.nvml.api.nvmlDeviceGetMemoryInfo(self.nvml.device).free / MIB
+                            if not math.isfinite(free) or free < 0: raise ValueError('invalid VRAM memory')
+                        except (self.nvml.api.NVMLError, OSError, ValueError, AttributeError, TypeError) as error:
+                            b = self.clock_ns()
+                            readings['vram_free_mib'] = Reading(None,a,b,memory_epoch,None,None,Quality.ERROR,
+                                                               detail=type(error).__name__,source='NVML memory')
+                        else:
+                            b = self.clock_ns()
                     readings['gpu_pct'] = utilization
-                    readings['vram_free_mib'] = Reading(free, a, b, memory_epoch,
-                                                       self.serial, a + HOST_TTL_NS, Quality.FRESH,
-                                                       source='NVML memory')
+                    if 'vram_free_mib' not in readings:
+                        readings['vram_free_mib'] = Reading(free,a,b,memory_epoch,self.serial,a+HOST_TTL_NS,
+                                                            Quality.FRESH,source='NVML memory')
                 else:
                     readings['gpu_pct'], readings['vram_free_mib'] = self._smi(self.clock_ns(), utilization)
             else:
                 readings['gpu_pct'], readings['vram_free_mib'] = self._smi(self.clock_ns())
+        return readings, peak
+
+    def sample(self):
+        self.serial += 1
+        if self.cupti_profile and self.uuid:
+            # The slower profile establishes fresh host and memory evidence
+            # after its independent GPU session. Preserve all actual source
+            # timestamps and TTLs, including cached CPU identity.
+            gpu,peak=self._gpu_readings()
+            readings=self._host_readings()
+        else:
+            readings=self._host_readings()
+            gpu,peak=self._gpu_readings()
+        readings.update(gpu)
         evidence = Evidence(MappingProxyType(readings), self.required, peak)
         return Snapshot(*(readings[k].value if k in readings else None for k in (*HOST_FIELDS, *GPU_FIELDS)),
                         evidence=evidence)

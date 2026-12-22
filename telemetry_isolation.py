@@ -115,12 +115,13 @@ class Generation:
 class IsolatedSensors:
     def __init__(self, gpu, profile=None, *, clock_ns=time.monotonic_ns,
                  factory=NativeWorker, generation_factory=Generation,
-                 query_ns=QUERY_NS, start_ns=START_NS):
+                 query_ns=QUERY_NS, start_ns=START_NS, allow_recovery=True):
         self.gpu, self.profile = gpu, profile
         self.required = HOST_FIELDS + (GPU_FIELDS if gpu else ())
         self.clock_ns, self.factory = clock_ns, factory
         self.generation_factory = generation_factory
         self.query_ns, self.start_ns = query_ns, start_ns
+        self.allow_recovery = allow_recovery
         self.session = uuid.uuid4().hex
         self.generation = None
         self.number = self.request = 0
@@ -136,7 +137,7 @@ class IsolatedSensors:
 
     def recover(self):
         """Admission only; do not open again before verified old cleanup."""
-        if (self.active or self.number >= 3 or not self.generation or
+        if (not self.allow_recovery or self.active or self.number >= 3 or not self.generation or
                 (self.generation.done.is_set() and not self.generation.clean)):
             return False
         self.generation.stop.set()

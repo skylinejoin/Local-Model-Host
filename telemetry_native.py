@@ -19,7 +19,9 @@ IO_NAMES = ('connect_op', 'read_op', 'write_op')
 
 
 class NativeWorker:
-    def __init__(self):
+    def __init__(self, interpreter=None, site_directory=None):
+        self.interpreter = interpreter or sys.executable
+        self.site_directory = site_directory
         self.k = None
         self.job = None
         self.proc = None
@@ -85,8 +87,10 @@ class NativeWorker:
         try:
             std = tuple(p._duplicate(msvcrt.get_osfhandle(fd)) for _ in range(3))
             child = p._duplicate(self.child)
-            argv = [sys.executable, '-I', str(script or Path(__file__).with_name('telemetry_worker.py')),
+            flags = ['-I', '-S', '-B'] if self.site_directory else ['-I']
+            argv = [self.interpreter, *flags, str(script or Path(__file__).with_name('telemetry_worker.py')),
                     str(child), session, str(generation), gpu, profile or '']
+            if self.site_directory: argv.append(self.site_directory)
             p._create(self.job, argv, (*std, child), None)
         finally:
             os.close(fd)

@@ -157,3 +157,17 @@ An explicitly selected alternative profile is **experimental**, not interchangea
 - The metric is the maximum of GR- and SM-active-cycle percentages over the session, with raw NVML utilization and observed NVML batch peaks as additional busy-only vetoes. It is **not** equivalent to NVML kernel busy percentage and does not prove all engines idle. Original admission/stop thresholds, CPU/RAM/VRAM requirements, final fresh sample gate, runtime deadlines and cleanup mechanisms remain unchanged.
 - Driver/permission/API/session failures latch UNKNOWN for the current worker. Worker replacement cannot inherit the profile's previous qualification. The optional profiling session is exclusive and may conflict with other tooling; no game frame-time guarantee, full hardware coverage, or broad driver compatibility is claimed.
 - Current physical evidence: device-level idle windows, external CUDA and D3D11 copy pulses, a measured 300ms CUDA high-utilization pulse and independent clock-domain validation. Administrator **diagnostic only**, with a fixed harmless placeholder and default resource thresholds, demonstrated real successful creation/exit and complete Worker cleanup while idle, and real refusal at the final GO check during a 300ms CUDA pulse (92.57% reading). A normal-user probe on the same machine failed closed on driver permissions. The default one-second supervisor polling can miss a burst between observations; this is not a hard real-time guarantee. Full normal-user positive acceptance and release approval are still pending. A dry run only previews config and does not perform GPU sampling.
+## 隔离管理员采集进程（实验候选）
+
+`gpu_measurement_profile: "experimental-cupti-broker-v1"` 可在保持 NVIDIA 默认计数器限制的情况下使用独立管理员采集。Supervisor、Gate、Job 和用户指定的应用始终由**普通权限**控制器启动；如果控制器自身已提权，CLI 拒绝。不要对不可信 checkout、解释器或依赖授予 UAC 权限。
+
+- 使用独立、可信的 Python venv，预先安装已固定的官方 CUPTI 可选依赖。普通权限运行 `run.py config.json --execute-experimental`；选配 broker profile 后，系统将对固定只读采集进程进行一次 UAC 确认。拒绝或无法确认时不会启动应用，不会自动再次请求提权。
+- 普通控制器创建随机的一次性本机消息管道，验证 ShellExecuteEx 返回进程句柄对应的连接 PID；broker 验证管道服务器 PID、父进程创建时间、实际基础解释器路径。跨进程消息仅允许有界 sample/close，严格会话、代、请求编号和 deadline，禁止通过 IPC 指定应用命令。
+- 特权端通过固定基础解释器和 `-I -S -B` 运行，依赖目录取普通控制器自己的可信 venv，不运行 .pth / sitecustomize；采集 Worker 本身在 broker 私有 kill-on-close Job 中。仅 broker 能读硬件计数器，不托管实际 AI Job。源发生权限/独占冲突、超时或数据异常，一律 UNKNOWN 并且不自动重新放行。Broker 失联、父进程退出或长期无请求时 watchdog 终止采集；正常退出代码 0 仅在嵌套 Worker Job 正向回收确认后返回。无法确认时保留清理标记。
+- CUPTI profile 在完成实际 GPU 捕获后重新查询 VRAM 和主机 RAM/CPU 字段，将各自独立有效期保留下来，不把旧数据重新标记为新鲜。默认资源阈值、轮询间隔、原有 Deadline 和 Job 回收策略不变。
+- 此为候选实现，不承诺对任意本地恶意程序构建了系统级安全沙箱。正式部署须信任发布内容、解释器及依赖的完整性；不改变 NVIDIA 或 Windows 全局设置。不等同于所有 GPU、驱动、所有 GPU 引擎和游戏帧时间的完整保证。
+
+
+已提供独立示例 `config.cupti.example.json` 和可选依赖清单 `requirements-cupti.txt`。在普通权限的可信 venv 中可使用 `python -m pip install -r requirements.txt -r requirements-cupti.txt`（仅 Windows），将示例文件复制为自己的配置并替换 UUID，再执行 `python run.py config.json` 预览或 `python run.py config.json --execute-experimental` 明确运行。UAC 只授权只读 broker，不授权配置中的应用命令。
+
+实机证据：正常权限 CLI 在默认阈值下启动已知无害占位程序（应用自身确认非管理员、exit 0、清理标记归零）；300ms 压力最终 GO 读取新鲜 91.83% 而拒绝且回收；故障注入终止本测试普通父进程后，已识别的管理员 broker PID 和两名采集后代均退出。以上是限定设备/驱动的测试，不等同于所有平台验证。

@@ -323,10 +323,11 @@ def is_elevated_windows():
 
 def resolve_gpu_profile(cfg):
     from telemetry_cupti import PROFILE as CUPTI_PROFILE
+    from telemetry_broker_native import BROKER_PROFILE
     legacy, profile = cfg.get('nvml_sample_clock'), cfg.get('gpu_measurement_profile')
     if legacy not in (None, 'verified-unix-us'):
         raise ValueError('unknown NVML sample clock profile')
-    if profile is not None and (profile != CUPTI_PROFILE or legacy is not None):
+    if profile is not None and (profile not in (CUPTI_PROFILE,BROKER_PROFILE) or legacy is not None):
         raise ValueError('choose exactly one supported GPU measurement profile')
     return profile or legacy
 
@@ -344,7 +345,8 @@ def main():
     if not uuid or not isinstance(uuid,str) or not uuid.startswith('GPU-'): p.error('Set explicit NVIDIA GPU UUID even for CPU-only tasks')
     from telemetry_isolation import IsolatedSensors
     from telemetry_cupti import PROFILE as CUPTI_PROFILE
-    if profile == CUPTI_PROFILE:
+    from telemetry_broker_native import BROKER_PROFILE, BrokerNativeWorker, START_NS as BROKER_START_NS
+    if profile in (CUPTI_PROFILE, BROKER_PROFILE):
         try: elevated = is_elevated_windows()
         except (OSError, RuntimeError) as exc: p.error(f'Cannot establish controller privilege: {exc}')
         if elevated:
@@ -365,7 +367,11 @@ def main():
         try:
             data_home = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local')
             directory = data_home / 'LocalModelHost'
-            sensors = IsolatedSensors(uuid, profile)
+            if profile == BROKER_PROFILE:
+                sensors = IsolatedSensors(uuid,CUPTI_PROFILE,factory=BrokerNativeWorker,
+                                          start_ns=BROKER_START_NS,allow_recovery=False)
+            else:
+                sensors = IsolatedSensors(uuid, profile)
             worker_marker = acquire_cleanup_marker(directory, name='telemetry-cleanup.pending')
             try:
                 marker = acquire_cleanup_marker(directory)

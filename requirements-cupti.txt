@@ -1,0 +1,2 @@
+# Optional Windows-only experimental hardware-counter dependency. Not bundled.
+nvidia-cuda-cupti==13.5.76; platform_system == "Windows"

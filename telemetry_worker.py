@@ -35,11 +35,19 @@ def serve(channel, session, generation, uuid, profile, factory, clock=time.monot
 
 
 def main():
-    if os.name != 'nt' or len(sys.argv) != 6:
+    if os.name != 'nt' or len(sys.argv) not in (6,7):
         raise SystemExit(2)
     from multiprocessing.connection import PipeConnection
     from telemetry import Sensors
-    handle, session, generation, uuid, profile = sys.argv[1:]
+    handle, session, generation, uuid, profile = sys.argv[1:6]
+    if len(sys.argv) == 7:
+        from telemetry_cupti import PROFILE as CUPTI_PROFILE
+        if profile != CUPTI_PROFILE or not sys.flags.no_site or not sys.flags.isolated:
+            raise SystemExit(2)
+        # Explicit dependency directory, no .pth files or sitecustomize.
+        site = Path(sys.argv[6]).resolve(strict=True)
+        if not site.is_dir() or site.name.lower() != 'site-packages': raise SystemExit(2)
+        sys.path.append(str(site))
     # Do not inherit the private endpoint into nvidia-smi or other descendants.
     os.set_handle_inheritable(int(handle), False)
     with PipeConnection(int(handle)) as channel:
