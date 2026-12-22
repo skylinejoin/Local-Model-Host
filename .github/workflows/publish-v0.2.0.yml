@@ -1,0 +1,65 @@
+name: Publish verified V0.2.0 source release
+on:
+  push:
+    branches:
+      - release/publish-v0.2.0
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: release-v0.2.0
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      CANDIDATE_SHA: 04b6f8c51b47dbcec935bcc7156728d8c952f671
+      CANDIDATE_BRANCH: release/v0.2-candidate
+      RELEASE_TAG: v0.2.0
+    steps:
+      - name: Verify candidate and exact CI before publishing source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GH_REPO" = "skylinejoin/Local-Model-Host"
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/$CANDIDATE_BRANCH" --jq .object.sha)" = "$CANDIDATE_SHA"
+          for run in 50991099096 50991099313; do
+            gh api "repos/$GH_REPO/actions/runs/$run" |
+              jq -e --arg sha "$CANDIDATE_SHA" --arg branch "$CANDIDATE_BRANCH" '.head_sha == $sha and .head_branch == $branch and .status == "completed" and .conclusion == "success"' >/dev/null
+          done
+          # Fail closed if a tag or release already exists; never replace either.
+          test "$(gh api "repos/$GH_REPO/git/matching-refs/tags/$RELEASE_TAG" --jq '[.[] | select(.ref == "refs/tags/v0.2.0")] | length')" = 0
+          gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == "v0.2.0") | .tag_name' > "$RUNNER_TEMP/existing-release.txt"
+          test ! -s "$RUNNER_TEMP/existing-release.txt"
+          cat > "$RUNNER_TEMP/release-notes.md" <<'RELEASE_NOTES'
+          ## Local-Model-Host V0.2.0 — Windows resource-admission and process-lifecycle safety
+
+          Exact release commit: `04b6f8c51b47dbcec935bcc7156728d8c952f671`.
+
+          ### What's included
+          - One-shot local workload admission with CPU/RAM/VRAM/GPU evidence, bounded authorization deadlines, typed launch acknowledgements, cleanup markers and no automatic replay.
+          - Windows Job Object CPU and private committed-memory caps, creation-time Job association, process-tree cleanup and bounded runtime enforcement.
+          - Independent telemetry worker, stale/unknown evidence rejection and final-GO source identity recheck.
+          - Optional experimental CUPTI PM GPU telemetry through a separate read-only elevated broker. Normal workloads remain non-elevated. No driver security setting changes are required. The default NVML configuration remains fail-closed when freshness is unproven.
+          - Documentation, configuration examples, third-party notices and repeatable test harnesses.
+
+          ### Verification
+          - [Python CI](https://github.com/skylinejoin/Local-Model-Host/actions/runs/50991099096) and [hosted Windows acceptance](https://github.com/skylinejoin/Local-Model-Host/actions/runs/50991099313) passed on the exact release commit. Hosted CI is not physical GPU evidence.
+          - Physical Windows 11 23H2, Python 3.11.16, RTX 5070 Ti Laptop (GB205), NVIDIA driver 621.47: 209 tests passed, 1 POSIX-only test skipped; lifecycle 5/5, R1 ownership 5/5, R3 native isolation 12/12.
+          - Real 800 ms runtime limit enforced; 15% CPU Job cap measured 15.61% across the short observation interval; 2 GiB Job commit cap refused the over-limit request (Win32 1455) with zero observed private-commit delta and complete process cleanup. Historical peak accounting is diagnostic, not proof of a successful allocation.
+          - Physical privileged broker security: verified peer identity, named-pipe client identification-only level 1, FRESH GPU evidence, and confirmed cleanup. Normal-user placeholder exited 0; a controlled 300.1 ms CUDA pulse produced 92.68% fresh utilization at final GO and admission was refused, with no application created. Ordinary-parent death reaped broker and its descendants. All test processes exited.
+
+          ### Scope and limitations
+          This is a source-code release. The experimental CUPTI profile is narrowly validated on the above hardware/driver with psutil 7.2.2, nvidia-ml-py 13.620.70, and optional separately installed NVIDIA CUPTI wheel 13.5.76. It is not a universal GPU-support claim. The default profile rejects unqualified telemetry. No guarantee of per-frame scheduling, all-engine idle, instantaneous CPU cap measurement, GPU hard quotas, or detecting all sub-poll bursts. No real game/AI workload or game FPS improvement was measured. No proprietary vendor binaries or private raw logs are included.
+
+          See the README and the validation record for setup, safety behavior and supported testing. The validation record contains the historical pre-hardening SHA as well; the physical revalidation results above apply to the release SHA.
+          RELEASE_NOTES
+          gh release create "$RELEASE_TAG" --repo "$GH_REPO" --target "$CANDIDATE_SHA" --title "Local-Model-Host V0.2.0" --notes-file "$RUNNER_TEMP/release-notes.md" --latest
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$CANDIDATE_SHA"
+          gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json url,isDraft,isPrerelease,tagName
