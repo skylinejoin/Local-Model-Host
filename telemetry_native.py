@@ -58,14 +58,24 @@ class NativeWorker:
             w.FILE_FLAG_OVERLAPPED | w.FILE_FLAG_FIRST_PIPE_INSTANCE,
             w.PIPE_TYPE_MESSAGE | w.PIPE_READMODE_MESSAGE | w.PIPE_WAIT | 8,
             1, MAX_FRAME, MAX_FRAME, 0, w.NULL)
+        # Arm the server before opening our local client. Going in the
+        # opposite order takes the already-connected path, which does not
+        # provide the pending connection completion this adapter expects.
+        connect_deadline = time.monotonic_ns() + 1_000_000_000
+        self.connect_op = w.ConnectNamedPipe(self.pipe, overlapped=True)
         self.child = w.CreateFile(address, w.GENERIC_READ | w.GENERIC_WRITE,
             0, w.NULL, w.OPEN_EXISTING, w.FILE_FLAG_OVERLAPPED, w.NULL)
+        while True:
+            done = self._finish('connect_op')
+            if done is not None:
+                _, _, err = done
+                if err:
+                    raise OSError(err, 'Worker pipe connection failed')
+                break
+            if time.monotonic_ns() >= connect_deadline:
+                raise TimeoutError('Worker pipe connection not confirmed')
+            time.sleep(.005)
         w.SetNamedPipeHandleState(self.child, w.PIPE_READMODE_MESSAGE, None, None)
-        self.connect_op = w.ConnectNamedPipe(self.pipe, overlapped=True)
-        _, err = self.connect_op.GetOverlappedResult(False)
-        if err:
-            raise OSError(err, 'Worker pipe connection not complete')
-        self.connect_op = None
         pid = DWORD()
         if not k.GetNamedPipeClientProcessId(self.pipe, C.byref(pid)) or pid.value != os.getpid():
             raise RuntimeError('unexpected Worker pipe client')

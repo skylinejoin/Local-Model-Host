@@ -12,6 +12,16 @@ class EvidenceExpired(RuntimeError):
 class AdmissionDeadlineExceeded(TimeoutError):
     """The application gate can no longer be released."""
 
+def _gpu_sample_identity(snapshot):
+    if snapshot.evidence is None:
+        return None
+    reading = snapshot.evidence.readings.get('gpu_pct')
+    if reading is None or reading.sample_id is None:
+        return None
+    return (reading.source, reading.sample_id_domain,
+            reading.source_epoch, reading.sample_id)
+
+
 @contextmanager
 def managed_job(job):
     try:
@@ -82,7 +92,8 @@ def supervise(task,limits,sensors,backend,*,sleep=time.sleep,wait_seconds=60,run
         check_admission_deadline()
         while True:
             try:
-                ready, why = gate.observe(sample_before_deadline(), clock_ns())
+                quorum_sample = sample_before_deadline()
+                ready, why = gate.observe(quorum_sample, clock_ns())
             except AdmissionDeadlineExceeded:
                 raise
             except Exception:
@@ -101,16 +112,33 @@ def supervise(task,limits,sensors,backend,*,sleep=time.sleep,wait_seconds=60,run
 
         with managed_job(backend(limits)) as job:
             check_admission_deadline()
-            # Fresh sample after establishing enforcement, before releasing gate.
+            # Re-check after establishing enforcement. A still-valid sample
+            # that completed the quorum is not a new post-quorum GPU reading.
+            quorum_gpu = _gpu_sample_identity(quorum_sample)
             try:
-                final_sample = sample_before_deadline()
-                if final_sample.evidence is not None:
-                    ready, why = gate.observe(final_sample, clock_ns())
-                    if not ready and not why:
-                        why = 'telemetry warming up'
-                else:
-                    why = pressure(final_sample, limits, task, starting=True,
-                                   now_ns=clock_ns(), required=required)
+                while True:
+                    final_sample = sample_before_deadline()
+                    if final_sample.evidence is not None:
+                        ready, why = gate.observe(final_sample, clock_ns())
+                        if not ready and not why:
+                            why = 'telemetry warming up'
+                    else:
+                        why = pressure(final_sample, limits, task, starting=True,
+                                       now_ns=clock_ns(), required=required)
+                    if why or quorum_gpu is None:
+                        break
+                    final_gpu = _gpu_sample_identity(final_sample)
+                    if final_gpu is None or final_gpu[:3] != quorum_gpu[:3]:
+                        why = 'GPU evidence source changed before GO'
+                        break
+                    if final_gpu[3] > quorum_gpu[3]:
+                        break
+                    if final_gpu[3] < quorum_gpu[3]:
+                        why = 'GPU evidence moved backwards before GO'
+                        break
+                    last_blocker = 'waiting for a new GPU sample before GO'
+                    remaining = check_admission_deadline()
+                    sleep(min(poll_ns, 50_000_000, remaining) / 1e9)
             except AdmissionDeadlineExceeded:
                 raise
             except Exception:

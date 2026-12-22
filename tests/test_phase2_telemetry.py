@@ -119,6 +119,56 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(sent, [])
         job.close.assert_called_once()
 
+    def test_final_gpu_duplicate_waits_under_same_absolute_deadline(self):
+        clock = [10]
+        fake = Mock()
+        fake.required = REQUIRED
+        a = evidence(1, expires=1_000_000_000)
+        b = evidence(2, expires=900_000_000)
+        fake.sample.side_effect = (a, a, b)
+        job = Mock()
+        job.start.side_effect = lambda *args, before_release: before_release() and None
+        job.poll.return_value = 0
+        sleeps = []
+        def advance(delay):
+            sleeps.append(delay)
+            clock[0] += round(delay * 1e9)
+        result = supervise(TASK, Limits(stable_samples=1), fake, lambda _:job,
+                           clock_ns=lambda: clock[0], sleep=advance)
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(len(sleeps), 1)
+        self.assertEqual(fake.sample.call_count, 3)
+        job.start.assert_called_once()
+
+    def test_final_gpu_duplicate_cannot_release_at_deadline(self):
+        clock = [10]
+        fake = Mock()
+        fake.required = REQUIRED
+        fake.sample.return_value = evidence(1, expires=1_000_000_000)
+        job = Mock()
+        def advance(delay):
+            clock[0] += round(delay * 1e9)
+        result = supervise(TASK, Limits(stable_samples=1), fake, lambda _:job,
+                           clock_ns=lambda: clock[0], sleep=advance, wait_seconds=.051)
+        self.assertEqual(result['status'], 'not_started')
+        self.assertEqual(result['reason'], 'admission timeout')
+        self.assertIn('new GPU sample', result['last_blocker'])
+        job.start.assert_not_called()
+        job.close.assert_called_once()
+
+    def test_final_gpu_source_change_is_not_a_new_sample(self):
+        fake = Mock()
+        fake.required = REQUIRED
+        changed = Reading(20, 0, 1, 0, 2, 1000, Quality.FRESH,
+                          source='other provider', sample_id_domain='other domain')
+        fake.sample.side_effect = (evidence(1), evidence(2, overrides={'gpu_pct': changed}))
+        job = Mock()
+        result = supervise(TASK, Limits(stable_samples=1), fake, lambda _:job,
+                           clock_ns=lambda: 10)
+        self.assertEqual(result['status'], 'not_started')
+        self.assertEqual(result['reason'], 'GPU evidence source changed before GO')
+        job.start.assert_not_called()
+
     def test_300ms_pulse_phase_can_be_invisible(self):
         def peak(phase):
             intervals = [(0,210),(210,420),(420,630)]

@@ -75,3 +75,71 @@ git rev-parse HEAD
 `run.py` 管一次执行和截止时间；`policy.py` 管余量、门槛和样本时效；`windows_job.py` 与 Gate 负责 Windows 进程归属与回收；隔离的遥测 Worker 让资源查询不堵住主控制路径。V0.3 的帧时间反馈、GPU 在途控制、合作式让位和真实游戏共存试验不属于此版本。
 
 [MIT 许可证](LICENSE) · [来源与边界](LICENSE-NOTES.md) · [第三方说明](THIRD_PARTY_NOTICES.md) · [免责声明](DISCLAIMER.md)。本项目独立实现，不包含 Breeze 源码、模型权重、游戏或私人配置。
+
+## 项目导航
+
+| 想了解什么 | 从哪里开始 |
+| --- | --- |
+| 试用但不启动命令 | 上面的「快速开始」；也可直接看 [示例配置](config.example.json) |
+| 运行一个自定义任务 | 下面的「自定义任务示例」和上面的「实际工作流」 |
+| 理解准入、超时和清理 | 下面的「一项任务的生命周期」和 [准入协议](docs/phase2-protocol.md) |
+| 核验测试覆盖范围 | 下面的「怎样读验收结果」和 [Windows 验收入口](tools/windows_acceptance/README.md) |
+| 查看实现和贡献 | 下面的「维护索引」 |
+
+### 自定义任务示例
+
+先复制配置到 Git 已忽略的本地文件，避免把个人路径和 GPU 标识提交到仓库。
+
+```powershell
+Copy-Item .\config.example.json .\config.local.json
+nvidia-smi -L
+.\.venv\Scripts\python.exe run.py config.local.json
+```
+
+把示例里的任务替换成无害短命令，例如如下的 `task`（路径仅示意，请换成自己的 Python，JSON 中的反斜杠要写两次）：
+
+```json
+{
+  "name": "本地短任务",
+  "command": ["C:\\LMH\\.venv\\Scripts\\python.exe", "-c", "print('hello')"],
+  "vram_peak_mib": 0
+}
+```
+
+`vram_peak_mib: 0` 表示任务不声明 GPU 显存需求。控制器仍检查指定 NVIDIA 设备的遥测，并设置 `CUDA_VISIBLE_DEVICES=-1`。这个环境变量只对遵守它的软件有效，不是操作系统级 GPU 禁用。正值仅用于准入预算，并让控制器向子进程传递指定设备的可见性提示。不要把任意网页、脚本链接或来源不明的可执行文件当作任务。
+
+### 一项任务的生命周期
+
+1. **预览**：读取并校验 JSON，默认不启动任务、不探测 NVML。只有显式传入 `--execute-experimental` 才进入 Windows 实时路径。
+2. **等待准入**：连续获得符合条件的新样本；每次读到同一源样本不会增加计数。物理内存与系统提交空间各要留出预留加上 Job 的内存额度；可用显存要留出预留加任务预估值。利用率达到启动阈值就不予准入。
+3. **启动**：候选任务置于专用 Windows Job；Gate 在释放授权前核对期限和进程归属。启动回执丢失不等于子进程没创建，不重新执行同一个任务。
+4. **运行**：独立 Worker 查询遥测，控制器不在主线程同步调用 NVML。达到停止阈值、可用资源跌破预留、必要遥测失效或超过时间预算，会触发 Job 回收。控制器没有保存应用内部状态，不会自动恢复。
+5. **退出**：确认其负责的应用进程树和遥测 Worker 的清理。如果无法确认，会保留相应标记阻止下一次 live；原生 I/O 未确认结束时，控制器可能继续保留对象。不要手动清除标记或随意结束其他进程。
+
+### 结果和排错速查
+
+| 看到的结果 | 含义与处理 |
+| --- | --- |
+| `dry-run` / `command_executed: false` | 只是预览；不代表驱动、任务路径、硬件或回收已通过。 |
+| `completed` / `failed` | 观察到应用退出，分别为应用退出码 0 或非 0。应用退出码 125 不是 Gate 拒绝。 |
+| `not_started` | 未放行或未能启动。查看 `reason`、`last_blocker` 和可用的 `launch_status`。GPU 信息过期或无法验证时不能放行；重新安装 Python 依赖也不能代替时钟验证。 |
+| `interrupted_unknown` | 授权后的启动或运行未得到完整结论，或在资源压力／超时下被中断。先核对输出与清理，不要直接重试非幂等任务。 |
+| 配置时报错或出现清理标记 | 确认使用同一个虚拟环境、NVIDIA 驱动和正确 UUID；先核查本次 Job、Worker 与回收证据。不能确认时保留标记。 |
+
+实时入口通常在 `completed` 时返回 0，其他任务结果返回 1；配置错误或清理失败可以返回 2。不要只看 shell 退出码判断进程是否曾被创建。采样间隙无法保证观察到每个瞬时尖峰；默认时间预算不是 Windows 硬实时保证。
+
+### 怎样读验收结果
+
+- **自动测试**：验证准入、协议、模拟负载和逻辑。GitHub Actions 跑 Ubuntu/Windows 的 Python 3.11、3.13 矩阵和独立 Windows 验收。托管 Windows 和物理机器的证据是两回事。
+- **Windows 物理机**：绑定到实际候选提交。生命周期和 R1 证据不能代替遥测失效后的清理、CPU／提交内存压力、NVML 样本时效或 300 ms 突发验证。如果当前驱动无法提供可信 GPU 时钟，保持拒绝放行，不靠压测时长补齐证据。
+- **性能边界**：控制 CPU 速率不等于保证瞬时 CPU 占用永不超线；提交内存峰值计数不等于成功分配量；观察 GPU 利用率不等于能限制其他进程的 GPU 或显存。没有游戏 FPS 提升、AI 吞吐提升或兼容所有 NVIDIA 驱动版本的保证。
+- **版本边界**：V0.3 的游戏帧反馈、GPU 调度和推理后端协作仍然是独立研究，不是 V0.2 的功能。以 GitHub Releases 和对应 SHA 的证据为准，不把候选分支当正式发布。
+
+### 维护索引
+
+| 路径 | 职责 |
+| --- | --- |
+| `run.py`、`policy.py` | 配置、任务监督、准入与停止判定 |
+| `windows_job.py`、`gate_worker.py`、`win32_gate_spawn.py` | 原生 Job、Gate 生命周期与进程归属 |
+| `telemetry.py`、`telemetry_isolation.py`、`telemetry_native.py`、`telemetry_worker.py`、`telemetry_wire.py` | 采样、隔离、管道和消息协议 |
+| `simulate.py`、`tests/`、`tools/windows_acceptance/` | 离线策略模拟、自动回归和 Windows 验收夹具 |

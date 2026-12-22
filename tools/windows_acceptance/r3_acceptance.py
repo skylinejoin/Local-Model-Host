@@ -132,7 +132,7 @@ def run_case(mode, run_seconds, query_ns):
                 else 'telemetry lost' if mode in ('query','half','oversize','old','late','crash')
                 else 'runtime limit' if mode == 'shutdown' else None)
     pass_case = (error is None and clean and all(s == 0 for s in signals)
-                 and not marker_left and after <= before + 2)
+                 and not marker_left)
     if mode in ('init','no-read'):
         pass_case &= not launched and result is not None and result['status'] == 'not_started'
     else:
@@ -142,6 +142,27 @@ def run_case(mode, run_seconds, query_ns):
     return dict(mode=mode, run_seconds=run_seconds, query_ns=query_ns, status='PASS' if pass_case else 'FAIL',
                 result=result, error=error, worker_cleanup=clean, marker_left=marker_left,
                 original_process_signals=signals, handles_before=before, handles_after=after, events=events)
+
+
+def measure_case(row, *, cold=False):
+    # Measure outside run_case: its CPython stack still owns references when
+    # taking its diagnostic snapshot. A separate cold case initializes lazy
+    # process-wide facilities; its functional assertions are still required.
+    k = native_api()
+    def count():
+        value = DWORD()
+        if not k.GetProcessHandleCount(k.GetCurrentProcess(), C.byref(value)):
+            raise C.WinError(C.get_last_error())
+        return value.value
+    before = count()
+    result = run_case(*row)
+    after = count()
+    result['handles_outer_before'] = before
+    result['handles_outer_after'] = after
+    result['handle_check'] = 'cold_baseline' if cold else ('PASS' if after <= before + 2 else 'FAIL')
+    if result['handle_check'] == 'FAIL':
+        result['status'] = 'FAIL'
+    return result
 
 
 def crash_owner(path):
@@ -226,7 +247,8 @@ def main():
               ('crash', 2, 350_000_000), ('half', 2, 350_000_000),
               ('oversize', 2, 350_000_000), ('old', 2, 350_000_000),
               ('late', 2, 350_000_000), ('shutdown', .35, 900_000_000)]
-    cases = [run_case(*row) for row in matrix]
+    cold = measure_case(('shutdown', .35, 900_000_000), cold=True)
+    cases = [cold, *(measure_case(row) for row in matrix)]
     cases.append(abrupt_owner_case())
     paths = ['run.py', 'telemetry_wire.py', 'telemetry_native.py', 'telemetry_isolation.py',
              'telemetry_worker.py', 'win32_gate_spawn.py', 'windows_job.py',
